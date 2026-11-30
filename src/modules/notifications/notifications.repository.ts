@@ -61,10 +61,18 @@ export class NotificationsRepository {
     });
   }
 
+  /**
+   * Avisos que só saem quando RESOLVIDOS (o job de lead sem contato os marca
+   * como lidos ao detectar o contato/vínculo/fechamento) — "Marcar todas" não
+   * os toca.
+   */
+  static readonly STICKY_KINDS = ['lead_no_contact', 'card_no_contact'];
+
   async markAllRead(userId: string, orgId: string) {
-    return this.prisma.notification.updateMany({
-      where: { recipientId: userId, organizationId: orgId, isRead: false },
-      data: { isRead: true, readAt: new Date() },
-    });
+    const count = await this.prisma.$executeRaw`
+      UPDATE notifications SET is_read = true, read_at = now()
+      WHERE recipient_id = ${userId} AND organization_id = ${orgId} AND is_read = false
+        AND COALESCE(data->>'kind', '') <> ALL(${NotificationsRepository.STICKY_KINDS})`;
+    return { count };
   }
 }

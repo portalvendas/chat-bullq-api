@@ -25,6 +25,29 @@ export class NotificationsRepository {
     return { notifications, total };
   }
 
+  /** Tipos que pedem AÇÃO — ficam fixos no topo do sino enquanto não lidos. */
+  static readonly ACTIONABLE: NotificationType[] = [
+    'LEAD_WAITING',
+    'SLA_BREACH',
+    'SLA_WARNING',
+    'CARD_INACTIVE',
+    'MENTION',
+    'AI_TOOL_FAILURE',
+  ] as NotificationType[];
+
+  async findUnreadActionable(userId: string, orgId: string, take: number) {
+    return this.prisma.notification.findMany({
+      where: {
+        recipientId: userId,
+        organizationId: orgId,
+        isRead: false,
+        type: { in: NotificationsRepository.ACTIONABLE },
+      },
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+  }
+
   async countUnread(userId: string, orgId: string) {
     return this.prisma.notification.count({
       where: { recipientId: userId, organizationId: orgId, isRead: false },

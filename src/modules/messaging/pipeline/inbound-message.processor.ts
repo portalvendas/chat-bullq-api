@@ -836,8 +836,9 @@ export class InboundMessageProcessor extends WorkerHost {
 
   /**
    * Notifica responsável + gestores sobre mensagem nova do cliente.
-   * Throttle por conversa via `metadata.lastNotifiedAt` (90s) pra não
-   * disparar uma notificação por mensagem numa rajada. Não notifica quem
+   * UMA notificação por conversa = a ÚLTIMA mensagem (collapseKey
+   * "msg:<conversationId>"): cada mensagem nova substitui a anterior no sino,
+   * e rajadas (< 90 s) não tocam beep/toast de novo. Não notifica quem
    * está com a conversa aberta na hora (presence) — evita o alerta redundante
    * pra quem já está lendo.
    */
@@ -848,7 +849,6 @@ export class InboundMessageProcessor extends WorkerHost {
     contactId: string;
     message: NormalizedInboundMessage;
   }): Promise<void> {
-    const THROTTLE_MS = 90_000;
     const conv = await this.prisma.conversation.findUnique({
       where: { id: params.conversationId },
       select: {
@@ -859,10 +859,6 @@ export class InboundMessageProcessor extends WorkerHost {
       },
     });
     if (!conv) return;
-
-    const meta = (conv.metadata as Record<string, any>) ?? {};
-    const last = meta.lastNotifiedAt ? new Date(meta.lastNotifiedAt).getTime() : 0;
-    if (Date.now() - last < THROTTLE_MS) return; // rajada — já avisou há pouco
 
     const label = this.channelLabel(conv.channel?.type);
     const who = conv.contact?.name || conv.contact?.phone || 'Cliente';
@@ -881,13 +877,7 @@ export class InboundMessageProcessor extends WorkerHost {
         contactId: params.contactId,
         channelType: conv.channel?.type ?? null,
       },
-    });
-
-    await this.prisma.conversation.update({
-      where: { id: params.conversationId },
-      data: {
-        metadata: { ...meta, lastNotifiedAt: new Date().toISOString() },
-      },
+      collapseKey: `msg:${params.conversationId}`,
     });
   }
 

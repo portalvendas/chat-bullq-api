@@ -44,6 +44,20 @@ export class NotificationsService {
     }
   }
 
+  /**
+   * Cria e entrega uma notificação.
+   *
+   * `collapseKey` (opcional) = "só a última vale": apaga as notificações
+   * anteriores do MESMO destinatário com a mesma chave antes de criar a nova.
+   * Usado em mensagens de cliente (1 por conversa = a última mensagem) e nos
+   * alertas de lead sem contato (o degrau 2h substitui o de 1h).
+   * O evento realtime leva `replaces` (ids removidos) e `replacedUnread`, para
+   * o sino trocar o item sem inflar o contador, e `silent` quando a anterior
+   * foi há menos de 90 s (rajada: não toca beep/toast de novo).
+   *
+   * Ex.: collapseKey "msg:<conversationId>" → o sino mostra só
+   *      "Maisa Coelho: 16 mm de profundidade" (a última), não as 4 mensagens.
+   */
   async notify(params: {
     recipientId: string;
     organizationId: string;
@@ -51,14 +65,42 @@ export class NotificationsService {
     title: string;
     body: string;
     data?: Record<string, any>;
+    collapseKey?: string;
   }) {
+    const data = { ...(params.data || {}), ...(params.collapseKey ? { collapseKey: params.collapseKey } : {}) };
+    let replaces: string[] = [];
+    let replacedUnread = 0;
+    let silent = false;
+    if (params.collapseKey) {
+      try {
+        const prev = await this.prisma.notification.findMany({
+          where: {
+            recipientId: params.recipientId,
+            organizationId: params.organizationId,
+            data: { path: ['collapseKey'], equals: params.collapseKey },
+          },
+          select: { id: true, isRead: true, createdAt: true },
+        });
+        if (prev.length) {
+          replaces = prev.map((n) => n.id);
+          replacedUnread = prev.filter((n) => !n.isRead).length;
+          const newest = Math.max(...prev.map((n) => n.createdAt.getTime()));
+          silent = replacedUnread > 0 && Date.now() - newest < 90_000;
+          await this.prisma.notification.deleteMany({ where: { id: { in: replaces } } });
+        }
+      } catch (err: any) {
+        // Falha no colapso não pode impedir o aviso: segue criando a nova.
+        this.logger.warn(`collapse de notificação falhou (${params.collapseKey}): ${err?.message ?? err}`);
+      }
+    }
+
     const notification = await this.repository.create({
       recipientId: params.recipientId,
       organizationId: params.organizationId,
       type: params.type,
       title: params.title,
       body: params.body,
-      data: params.data || {},
+      data,
     });
 
     await this.notifQueue.add('deliver', {
@@ -68,7 +110,10 @@ export class NotificationsService {
       type: params.type,
       title: params.title,
       body: params.body,
-      data: params.data,
+      data,
+      replaces,
+      replacedUnread,
+      silent,
     });
 
     return notification;
@@ -118,6 +163,7 @@ export class NotificationsService {
     title: string;
     body: string;
     data?: Record<string, any>;
+    collapseKey?: string;
   }) {
     const managers = await this.prisma.userOrganization.findMany({
       where: {
@@ -140,6 +186,7 @@ export class NotificationsService {
         title: params.title,
         body: params.body,
         data: params.data,
+        collapseKey: params.collapseKey,
       });
     }
     return { delivered: allowed.length };
@@ -147,8 +194,17 @@ export class NotificationsService {
 
   async findByUser(userId: string, orgId: string, page: number, limit: number) {
     const skip = (page - 1) * limit;
-    const { notifications, total } = await this.repository.findByUser(userId, orgId, skip, limit);
+    const { notifications: recent, total } = await this.repository.findByUser(userId, orgId, skip, limit);
     const unreadCount = await this.repository.countUnread(userId, orgId);
+    // PRIORIDADE: na 1ª página, os alertas "a resolver" não lidos vêm sempre
+    // (até 50), mesmo que uma rajada de mensagens os empurre para fora das
+    // últimas `limit`. O sino os mostra fixos no topo.
+    let notifications = recent;
+    if (page === 1) {
+      const pinned = await this.repository.findUnreadActionable(userId, orgId, 50);
+      const seen = new Set(pinned.map((n) => n.id));
+      notifications = [...pinned, ...recent.filter((n) => !seen.has(n.id))];
+    }
     return {
       notifications,
       unreadCount,

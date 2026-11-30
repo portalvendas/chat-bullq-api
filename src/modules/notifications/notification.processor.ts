@@ -12,7 +12,7 @@ export class NotificationProcessor extends WorkerHost {
   }
 
   async process(job: Job): Promise<any> {
-    const { notificationId, recipientId, organizationId, type, title, body, data } = job.data;
+    const { notificationId, recipientId, type, title, body, data, replaces, replacedUnread, silent } = job.data;
 
     this.realtimeGateway.emitToUser(recipientId, 'notification:new', {
       id: notificationId,
@@ -21,6 +21,10 @@ export class NotificationProcessor extends WorkerHost {
       title,
       body,
       data,
+      // Colapso ("só a última vale"): o sino remove estes ids e não soma no contador.
+      replaces: replaces ?? [],
+      replacedUnread: replacedUnread ?? 0,
+      silent: !!silent,
       createdAt: new Date().toISOString(),
     });
 

@@ -460,7 +460,8 @@ export class TinyOAuthCallbackController {
     } catch (err: any) {
       this.logger.error(`Callback OAuth Tiny falhou: ${err?.message ?? err}`);
       // Mesma conta conectada 2x → mensagem específica na tela de integrações.
-      return done(/já conectada/i.test(String(err?.message)) ? 'tiny=duplicate' : 'tiny=error');
+      const m = String(err?.message);
+      return done(/já conectada/i.test(m) ? 'tiny=duplicate' : /diferente/i.test(m) ? 'tiny=wrong_account' : 'tiny=error');
     }
   }
 }

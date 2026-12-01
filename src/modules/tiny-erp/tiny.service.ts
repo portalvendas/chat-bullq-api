@@ -157,17 +157,55 @@ export class TinyService {
     if (!integ) throw new BadRequestException('Conta do Tiny não encontrada');
 
     const tokens = await this.http.exchangeCode(code);
+    // Guarda os tokens anteriores: se a conta autorizada for OUTRA (não a que
+    // já tem pedidos nesta integração), restauramos e recusamos.
+    const previous = {
+      status: integ.status,
+      accessToken: integ.accessToken,
+      refreshToken: integ.refreshToken,
+      tokenExpiresAt: integ.tokenExpiresAt,
+      refreshExpiresAt: integ.refreshExpiresAt,
+    };
     await this.http.persistTokens(integ.id, tokens);
     const info = await this.http.getContaEmpresa(integ.id);
     const accountName = info?.nomeFantasia || info?.razaoSocial || info?.nome || null;
     const accountKey =
       this.digits(info?.cpfCnpj ?? info?.cnpj ?? info?.cpf ?? null) || (info?.id != null ? `id:${info.id}` : null);
 
+    // RECONEXÃO numa conta que já importou pedidos: precisa ser a MESMA conta
+    // do Tiny. Trocar a conta por baixo misturaria empresas e a reconciliação
+    // apagaria os pedidos da anterior (não existem na conta nova).
+    const docs = await this.prisma.tinyDocument.count({ where: { integrationId: integ.id } });
+    const norm = (v?: string | null) => String(v ?? '').trim().toLowerCase();
+    const otherAccount =
+      docs > 0 &&
+      ((integ.accountKey && accountKey && integ.accountKey !== accountKey) ||
+        (!integ.accountKey && integ.accountName && accountName && norm(integ.accountName) !== norm(accountName)));
+    if (otherAccount) {
+      await this.prisma.tinyIntegration.update({
+        where: { id: integ.id },
+        data: {
+          ...previous,
+          lastError: `Tentativa de reconectar com outra conta do Tiny ("${accountName ?? accountKey}"). Para outra empresa, use "Conectar outra empresa".`,
+        },
+      });
+      throw new BadRequestException('Conta do Tiny diferente da conectada');
+    }
+
+    // Conta repetida? 1) pelo CNPJ/CPF (quando o /info do Tiny devolve);
+    // 2) pela "impressão digital": os ids dos últimos pedidos/orçamentos da conta
+    //    autorizada. O id do Tiny é único na plataforma — se já existe em OUTRA
+    //    conta desta org, é a mesma conta do Tiny (ex.: navegador logado na
+    //    empresa errada na hora de autorizar).
+    let dup: { label: string | null; accountName: string | null } | null = null;
     if (accountKey) {
-      const dup = await this.prisma.tinyIntegration.findFirst({
+      dup = await this.prisma.tinyIntegration.findFirst({
         where: { organizationId, accountKey, id: { not: integ.id }, status: 'active' },
         select: { label: true, accountName: true },
       });
+    }
+    if (!dup) dup = await this.findSameTinyAccount(organizationId, integ.id);
+    {
       if (dup) {
         await this.prisma.tinyIntegration.update({
           where: { id: integ.id },
@@ -190,6 +228,41 @@ export class TinyService {
       },
     });
     return { organizationId, integrationId: integ.id };
+  }
+
+  /**
+   * Impressão digital da conta autorizada: lista a 1ª página de pedidos e de
+   * orçamentos (50 cada) e procura esses ids do Tiny em OUTRA integração da
+   * org. Achou = mesma conta do Tiny. Falha de rede = não bloqueia (o CNPJ
+   * e a trava de reconciliação em massa continuam valendo).
+   */
+  private async findSameTinyAccount(
+    organizationId: string,
+    integrationId: string,
+  ): Promise<{ label: string | null; accountName: string | null } | null> {
+    try {
+      const [ped, orc] = await Promise.all([
+        this.http.listarPedidos(integrationId, { offset: 0, limit: 50 }),
+        this.http.listarOrcamentos(integrationId, { offset: 0, limit: 50 }),
+      ]);
+      const ids = [
+        ...(ped.itens ?? []).map((x: any) => ({ kind: 'PEDIDO', tinyId: String(x?.id ?? '') })),
+        ...(orc.itens ?? []).map((x: any) => ({ kind: 'ORCAMENTO', tinyId: String(x?.id ?? '') })),
+      ].filter((x) => x.tinyId);
+      if (!ids.length) return null;
+      const hit = await this.prisma.tinyDocument.findFirst({
+        where: {
+          organizationId,
+          integrationId: { not: integrationId },
+          OR: ids.map((x) => ({ kind: x.kind, tinyId: x.tinyId })),
+        },
+        select: { integration: { select: { label: true, accountName: true } } },
+      });
+      return hit?.integration ?? null;
+    } catch (err: any) {
+      this.logger.warn(`impressão digital da conta Tiny falhou: ${err?.message ?? err}`);
+      return null;
+    }
   }
 
   /** Contas do Tiny da org (para a tela de integrações e o filtro "Empresa"). */
@@ -1492,6 +1565,13 @@ export class TinyService {
       select: { id: true, tinyId: true },
     });
     const suspeitos = candidatos.filter((c) => !liveIds.has(c.tinyId));
+    // TRAVA: sumiço em massa = quase certamente a conexão aponta para OUTRA
+    // conta do Tiny (ou a listagem veio incompleta), não exclusões reais.
+    // Aborta sem marcar nada e registra o erro na conta.
+    if (this.massRemoval(suspeitos.length, candidatos.length)) {
+      await this.flagMassRemoval(integrationId, 'pedidos', suspeitos.length, candidatos.length);
+      return { live: liveIds.size, scanned: candidatos.length, removed: 0 };
+    }
 
     // 3) confirma cada suspeito via detalhe (404 = realmente excluído).
     const paraRemover: string[] = [];
@@ -1523,6 +1603,21 @@ export class TinyService {
       `reconcileDeleted org=${organizationId} live=${liveIds.size} scanned=${candidatos.length} suspeitos=${suspeitos.length} pedidos=${paraRemover.length} orcamentos=${orcRemover.length} excluidos=${purged.deleted} mantidos_por_comprovante=${purged.kept}`,
     );
     return { live: liveIds.size, scanned: candidatos.length, removed };
+  }
+
+  /** Mais de 20% (e mais de 20 documentos) "sumidos" de uma vez = suspeito. */
+  private massRemoval(missing: number, total: number): boolean {
+    return missing > 20 && missing > total * 0.2;
+  }
+
+  private async flagMassRemoval(integrationId: string, what: string, missing: number, total: number) {
+    const msg =
+      `Reconciliação abortada: ${missing} de ${total} ${what} não existem nesta conta do Tiny. ` +
+      `A conexão pode estar em outra conta — nada foi removido.`;
+    this.logger.error(`reconcileDeleted conta=${integrationId}: ${msg}`);
+    await this.prisma.tinyIntegration
+      .update({ where: { id: integrationId }, data: { lastError: msg } })
+      .catch(() => undefined);
   }
 
   /** Orçamentos dos últimos 120 dias que sumiram do Tiny (confirmado por 404). */
@@ -1558,6 +1653,11 @@ export class TinyService {
       },
       select: { id: true, tinyId: true },
     });
+    const missing = candidatos.filter((c) => !live.has(c.tinyId)).length;
+    if (this.massRemoval(missing, candidatos.length)) {
+      await this.flagMassRemoval(integrationId, 'orçamentos', missing, candidatos.length);
+      return [];
+    }
     const out: string[] = [];
     for (const c of candidatos) {
       if (live.has(c.tinyId)) continue;

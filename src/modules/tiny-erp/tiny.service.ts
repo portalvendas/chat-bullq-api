@@ -1,4 +1,5 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
+import { encryptString, isEncryptionEnabled } from '../../common/crypto/secret-cipher';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
@@ -115,9 +116,16 @@ export class TinyService {
    */
   async startOAuth(
     organizationId: string,
-    opts?: { integrationId?: string; label?: string },
+    opts?: { integrationId?: string; label?: string; clientId?: string; clientSecret?: string },
   ): Promise<{ url: string; integrationId: string }> {
     const label = opts?.label?.trim() || null;
+    // App próprio da conta (os apps do Tiny são privados por conta): client_id +
+    // secret do app criado no Tiny DESSA empresa. Os dois juntos ou nenhum.
+    const clientId = opts?.clientId?.trim() || null;
+    const clientSecret = opts?.clientSecret?.trim() || null;
+    if (!!clientId !== !!clientSecret) {
+      throw new BadRequestException('Informe o Client ID e o Client Secret do aplicativo juntos');
+    }
     let integ = opts?.integrationId
       ? await this.prisma.tinyIntegration.findFirst({
           where: { id: opts.integrationId, organizationId },
@@ -137,8 +145,18 @@ export class TinyService {
     } else if (label && label !== integ.label) {
       integ = await this.prisma.tinyIntegration.update({ where: { id: integ.id }, data: { label } });
     }
+    if (clientId && clientSecret) {
+      integ = await this.prisma.tinyIntegration.update({
+        where: { id: integ.id },
+        data: {
+          clientId,
+          clientSecretEnc: isEncryptionEnabled() ? encryptString(clientSecret) : clientSecret,
+        },
+      });
+    }
     const state = this.signState(`${organizationId}|${integ.id}`);
-    return { url: this.http.buildAuthorizeUrl(state), integrationId: integ.id };
+    const creds = await this.http.credsFor(integ.id);
+    return { url: this.http.buildAuthorizeUrl(state, creds), integrationId: integ.id };
   }
 
   /**
@@ -156,7 +174,7 @@ export class TinyService {
       : await this.prisma.tinyIntegration.findFirst({ where: { organizationId }, orderBy: { createdAt: 'asc' } });
     if (!integ) throw new BadRequestException('Conta do Tiny não encontrada');
 
-    const tokens = await this.http.exchangeCode(code);
+    const tokens = await this.http.exchangeCode(code, await this.http.credsFor(integ.id));
     // Guarda os tokens anteriores: se a conta autorizada for OUTRA (não a que
     // já tem pedidos nesta integração), restauramos e recusamos.
     const previous = {
@@ -279,10 +297,13 @@ export class TinyService {
         lastOrcamentosSyncAt: true,
         lastError: true,
         createdAt: true,
+        clientId: true,
         _count: { select: { documents: true } },
       },
     });
     return rows.map((r) => ({
+      /** Usa app OAuth próprio (criado no Tiny desta empresa). Nunca expõe o secret. */
+      ownApp: !!r.clientId,
       id: r.id,
       label: r.label || r.accountName || 'Tiny',
       accountName: r.accountName,

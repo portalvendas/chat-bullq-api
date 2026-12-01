@@ -2170,6 +2170,11 @@ model TinyIntegration {
   /// Identificador da conta no Tiny (CNPJ/CPF da empresa, de /info) — evita
   /// conectar a mesma conta duas vezes.
   accountKey           String?   @map("account_key")
+  /// App OAuth PRÓPRIO desta conta do Tiny (os apps do Tiny são privados por
+  /// conta). Vazio = usa o app padrão do Kortia (env TINY_CLIENT_ID/SECRET).
+  clientId             String?   @map("client_id")
+  /// Client secret do app próprio, CIFRADO (secret-cipher).
+  clientSecretEnc      String?   @map("client_secret_enc") @db.Text
   /// pending (aguardando OAuth) | active | error | revoked
   status               String    @default("pending")
   accessToken          String?   @map("access_token") @db.Text

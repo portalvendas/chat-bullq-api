@@ -150,6 +150,21 @@ export class TinyController {
     return this.service.startOAuth(orgId, { integrationId, label });
   }
 
+  @Post('oauth/start')
+  @ApiOperation({
+    summary:
+      'Inicia o OAuth de uma conta do Tiny com o APP PRÓPRIO da empresa (client_id/secret no corpo, nunca na URL).',
+  })
+  startWithApp(
+    @CurrentOrg('id') orgId: string,
+    @Body('integrationId') integrationId?: string,
+    @Body('label') label?: string,
+    @Body('clientId') clientId?: string,
+    @Body('clientSecret') clientSecret?: string,
+  ): Promise<{ url: string; integrationId: string }> {
+    return this.service.startOAuth(orgId, { integrationId, label, clientId, clientSecret });
+  }
+
   @Get('status')
   @ApiOperation({ summary: 'Estado das conexões Tiny (conta principal + lista `accounts`)' })
   status(@CurrentOrg('id') orgId: string) {

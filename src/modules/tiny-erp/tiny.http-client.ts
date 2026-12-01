@@ -2,6 +2,14 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../database/prisma.service';
 import axios, { AxiosInstance } from 'axios';
+import { decryptString, isEncrypted } from '../../common/crypto/secret-cipher';
+
+/** Credenciais do app OAuth usado por uma conta do Tiny. */
+export interface TinyAppCreds {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+}
 
 /**
  * Cliente do ERP Olist Tiny (API pública v3), portado do `olist_client.py` do
@@ -53,7 +61,29 @@ export class TinyHttpClient {
     this.client = axios.create({ timeout: 30_000 });
   }
 
-  private creds(): { clientId: string; clientSecret: string; redirectUri: string } {
+  /**
+   * Credenciais do app OAuth. Os apps do Tiny são PRIVADOS por conta: a conta
+   * principal usa o app padrão do Kortia (env); outra empresa usa o app criado
+   * no Tiny DELA (client_id/secret salvos na integração, secret cifrado).
+   */
+  async credsFor(integrationId?: string | null): Promise<TinyAppCreds> {
+    const def = this.creds();
+    if (!integrationId) return def;
+    const integ = await this.prisma.tinyIntegration.findUnique({
+      where: { id: integrationId },
+      select: { clientId: true, clientSecretEnc: true },
+    });
+    if (!integ?.clientId || !integ.clientSecretEnc) return def;
+    let secret = integ.clientSecretEnc;
+    try {
+      secret = isEncrypted(secret) ? decryptString(secret) : secret;
+    } catch {
+      /* mantém o valor bruto */
+    }
+    return { clientId: integ.clientId, clientSecret: secret, redirectUri: def.redirectUri };
+  }
+
+  private creds(): TinyAppCreds {
     // Aceita tanto TINY_* (novo) quanto OLIST_* (reaproveita o app já criado
     // no Precificador) — o app da Meta/Tiny é o mesmo, só muda a redirect URI.
     const clientId =
@@ -71,8 +101,8 @@ export class TinyHttpClient {
   }
 
   /** URL de consentimento OAuth. `state` carrega org + integração (assinado no service). */
-  buildAuthorizeUrl(state: string): string {
-    const { clientId, redirectUri } = this.creds();
+  buildAuthorizeUrl(state: string, creds?: TinyAppCreds): string {
+    const { clientId, redirectUri } = creds ?? this.creds();
     const params = new URLSearchParams({
       response_type: 'code',
       client_id: clientId,
@@ -83,14 +113,14 @@ export class TinyHttpClient {
     return `${TinyHttpClient.AUTH_URL}?${params.toString()}`;
   }
 
-  private basicAuth(): string {
-    const { clientId, clientSecret } = this.creds();
-    return Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
+  private basicAuth(creds: TinyAppCreds): string {
+    return Buffer.from(`${creds.clientId}:${creds.clientSecret}`).toString('base64');
   }
 
-  /** Troca o `code` do callback por access_token + refresh_token. */
-  async exchangeCode(code: string): Promise<TinyTokenResponse> {
-    const { redirectUri } = this.creds();
+  /** Troca o `code` do callback por access_token + refresh_token (app da conta). */
+  async exchangeCode(code: string, creds?: TinyAppCreds): Promise<TinyTokenResponse> {
+    const c = creds ?? this.creds();
+    const { redirectUri } = c;
     const body = new URLSearchParams({
       grant_type: 'authorization_code',
       code,
@@ -98,22 +128,23 @@ export class TinyHttpClient {
     });
     const { data } = await this.client.post(TinyHttpClient.TOKEN_URL, body, {
       headers: {
-        Authorization: `Basic ${this.basicAuth()}`,
+        Authorization: `Basic ${this.basicAuth(c)}`,
         'Content-Type': 'application/x-www-form-urlencoded',
       },
     });
     return data as TinyTokenResponse;
   }
 
-  /** Renova o access_token a partir do refresh_token. */
-  async refresh(refreshToken: string): Promise<TinyTokenResponse> {
+  /** Renova o access_token (com o app da conta — o refresh só vale no app que emitiu). */
+  async refresh(refreshToken: string, creds?: TinyAppCreds): Promise<TinyTokenResponse> {
+    const c = creds ?? this.creds();
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
       refresh_token: refreshToken,
     });
     const { data } = await this.client.post(TinyHttpClient.TOKEN_URL, body, {
       headers: {
-        Authorization: `Basic ${this.basicAuth()}`,
+        Authorization: `Basic ${this.basicAuth(c)}`,
         'Content-Type': 'application/x-www-form-urlencoded',
       },
     });
@@ -141,7 +172,7 @@ export class TinyHttpClient {
     if (!integ.refreshToken) {
       throw new TinyApiError(401, 'Integração Tiny sem refresh_token');
     }
-    const data = await this.refresh(integ.refreshToken);
+    const data = await this.refresh(integ.refreshToken, await this.credsFor(integrationId));
     const updated = await this.persistTokens(integrationId, data);
     return updated.accessToken!;
   }
@@ -200,7 +231,7 @@ export class TinyHttpClient {
             where: { id: integrationId },
           });
           if (integ?.refreshToken) {
-            const data = await this.refresh(integ.refreshToken);
+            const data = await this.refresh(integ.refreshToken, await this.credsFor(integrationId));
             const up = await this.persistTokens(integrationId, data);
             token = up.accessToken!;
             continue;

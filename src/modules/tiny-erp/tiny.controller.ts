@@ -138,21 +138,50 @@ export class TinyController {
   }
 
   @Get('oauth/start')
-  @ApiOperation({ summary: 'URL de consentimento OAuth do Tiny' })
-  start(@CurrentOrg('id') orgId: string): Promise<{ url: string }> {
-    return this.service.startOAuth(orgId);
+  @ApiOperation({
+    summary:
+      'URL de consentimento OAuth do Tiny. ?integrationId= reconecta uma conta; ?label= (sem id) conecta uma NOVA conta (outra empresa).',
+  })
+  start(
+    @CurrentOrg('id') orgId: string,
+    @Query('integrationId') integrationId?: string,
+    @Query('label') label?: string,
+  ): Promise<{ url: string; integrationId: string }> {
+    return this.service.startOAuth(orgId, { integrationId, label });
   }
 
   @Get('status')
-  @ApiOperation({ summary: 'Estado da conexão Tiny' })
+  @ApiOperation({ summary: 'Estado das conexões Tiny (conta principal + lista `accounts`)' })
   status(@CurrentOrg('id') orgId: string) {
     return this.service.getStatus(orgId);
   }
 
+  @Get('accounts')
+  @ApiOperation({ summary: 'Contas do Tiny conectadas (uma por empresa/ERP)' })
+  accounts(@CurrentOrg('id') orgId: string) {
+    return this.service.listAccounts(orgId);
+  }
+
+  @Patch('accounts/:integrationId')
+  @ApiOperation({ summary: 'Renomeia a empresa de uma conta do Tiny' })
+  renameAccount(
+    @CurrentOrg('id') orgId: string,
+    @Param('integrationId') integrationId: string,
+    @Body('label') label: string,
+  ) {
+    return this.service.renameAccount(orgId, integrationId, label);
+  }
+
+  @Delete('accounts/:integrationId')
+  @ApiOperation({ summary: 'Remove uma conta do Tiny que nunca importou documentos' })
+  removeAccount(@CurrentOrg('id') orgId: string, @Param('integrationId') integrationId: string) {
+    return this.service.removeAccount(orgId, integrationId);
+  }
+
   @Post('sync')
-  @ApiOperation({ summary: 'Sincroniza pedidos e orçamentos do Tiny agora' })
-  sync(@CurrentOrg('id') orgId: string) {
-    return this.service.syncNow(orgId);
+  @ApiOperation({ summary: 'Sincroniza pedidos e orçamentos de todas as contas do Tiny (ou só ?integrationId=)' })
+  sync(@CurrentOrg('id') orgId: string, @Query('integrationId') integrationId?: string) {
+    return this.service.syncNow(orgId, { integrationId: integrationId || undefined });
   }
 
   @Post('backfill-dates')
@@ -215,8 +244,9 @@ export class TinyController {
     @Query('to') to?: string,
     @Query('vendedor') vendedor?: string,
     @Query('channel') channel?: string | string[],
+    @Query('empresa') empresa?: string | string[],
   ) {
-    return this.service.summary(orgId, from, to, vendedor, toArray(channel));
+    return this.service.summary(orgId, from, to, vendedor, toArray(channel), toArray(empresa));
   }
 
   @Get('leads-no-response')
@@ -320,6 +350,7 @@ export class TinyController {
     @Query('vendedor') vendedor?: string,
     @Query('comprovante') comprovante?: string,
     @Query('channel') channel?: string | string[],
+    @Query('empresa') empresa?: string | string[],
   ) {
     const k = kind === 'ORCAMENTO' ? 'ORCAMENTO' : 'PEDIDO';
     return this.service.listDocuments(
@@ -332,6 +363,7 @@ export class TinyController {
       vendedor,
       comprovante,
       toArray(channel),
+      toArray(empresa),
     );
   }
 
@@ -387,9 +419,9 @@ export class TinyController {
   }
 
   @Delete('connection')
-  @ApiOperation({ summary: 'Desconecta a integração Tiny' })
-  async disconnect(@CurrentOrg('id') orgId: string) {
-    await this.service.disconnect(orgId);
+  @ApiOperation({ summary: 'Desconecta uma conta do Tiny (?integrationId=) ou todas' })
+  async disconnect(@CurrentOrg('id') orgId: string, @Query('integrationId') integrationId?: string) {
+    await this.service.disconnect(orgId, integrationId || undefined);
     return { ok: true };
   }
 }
@@ -427,7 +459,8 @@ export class TinyOAuthCallbackController {
       return done('tiny=connected');
     } catch (err: any) {
       this.logger.error(`Callback OAuth Tiny falhou: ${err?.message ?? err}`);
-      return done('tiny=error');
+      // Mesma conta conectada 2x → mensagem específica na tela de integrações.
+      return done(/já conectada/i.test(String(err?.message)) ? 'tiny=duplicate' : 'tiny=error');
     }
   }
 }

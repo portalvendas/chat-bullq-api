@@ -1,4 +1,5 @@
 import { Injectable } from '@nestjs/common';
+import { accountNumberTag, primaryTinyIntegrationId } from '../../common/tiny-account.util';
 import { PrismaService } from '../../database/prisma.service';
 import { MetaAdsService } from './meta-ads.service';
 import { AdsPerformanceService } from './ads-performance.service';
@@ -1228,10 +1229,13 @@ export class DashboardService {
       select: {
         kind: true, tinyId: true, numero: true, data: true, valor: true, situacao: true,
         clienteNome: true, clienteEmail: true, clienteTelefone: true,
-        contactId: true, matchedBy: true, raw: true, createdAt: true,
+        contactId: true, matchedBy: true, raw: true, createdAt: true, integrationId: true,
       },
       orderBy: { data: 'asc' },
     });
+    // Várias empresas (contas do Tiny): o nº do pedido pode repetir — a conta
+    // não principal ganha a marca da conta no Order ID (senão o Google descarta).
+    const primaryTiny = await primaryTinyIntegrationId(this.prisma, organizationId);
 
     const cids = [...new Set(docs.map((d) => d.contactId).filter(Boolean))] as string[];
     const contacts = cids.length
@@ -1280,7 +1284,11 @@ export class DashboardService {
       const value = round2(num(d.valor));
       const name = convName(d.kind);
       const time = convTime(d, c?.createdAt ?? null);
-      const oid = orderId(d.kind, d.numero, d.tinyId);
+      const oid = orderId(
+        d.kind,
+        d.numero ? `${accountNumberTag(d.integrationId, primaryTiny)}${d.numero}` : null,
+        d.tinyId,
+      );
       const email = normEmail(c?.email ?? d.clienteEmail);
       const phone = normPhoneE164(c?.phone ?? d.clienteTelefone);
       const cliente = String(c?.name ?? d.clienteNome ?? '').trim();

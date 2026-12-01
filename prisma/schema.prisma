@@ -283,7 +283,7 @@ model Organization {
   whatsappTemplates       WhatsappTemplate[]
   leadAdsPages            LeadAdsPage[]
   instagramComments       InstagramComment[]
-  tinyIntegration         TinyIntegration?
+  tinyIntegrations        TinyIntegration[]
   tinyDocuments           TinyDocument[]
   metaCapiConfig          MetaCapiConfig?
   metaCapiEvents          MetaCapiEvent[]
@@ -2161,9 +2161,15 @@ model LeadAdsPage {
 
 /// Conexão OAuth com o ERP Olist Tiny (uma por organização). Guarda os tokens
 /// e o estado do sync incremental de pedidos/orçamentos.
+/// Conta do Tiny conectada. Uma organização pode ter VÁRIAS (uma por empresa/ERP).
 model TinyIntegration {
   id                   String    @id @default(cuid())
-  organizationId       String    @unique @map("organization_id")
+  organizationId       String    @map("organization_id")
+  /// Nome da empresa/ERP exibido no CRM (ex.: "Armazém Decora", "Empresa B").
+  label                String?
+  /// Identificador da conta no Tiny (CNPJ/CPF da empresa, de /info) — evita
+  /// conectar a mesma conta duas vezes.
+  accountKey           String?   @map("account_key")
   /// pending (aguardando OAuth) | active | error | revoked
   status               String    @default("pending")
   accessToken          String?   @map("access_token") @db.Text
@@ -2181,8 +2187,10 @@ model TinyIntegration {
   createdAt            DateTime  @default(now()) @map("created_at")
   updatedAt            DateTime  @updatedAt @map("updated_at")
 
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  organization Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  documents    TinyDocument[]
 
+  @@index([organizationId], name: "idx_tinyinteg_org")
   @@map("tiny_integrations")
 }
 
@@ -2191,6 +2199,8 @@ model TinyIntegration {
 model TinyDocument {
   id              String    @id @default(cuid())
   organizationId  String    @map("organization_id")
+  /// Conta do Tiny (empresa/ERP) de onde veio o documento.
+  integrationId   String    @map("integration_id")
   /// PEDIDO | ORCAMENTO
   kind            String
   /// id do recurso no Tiny (pedido.id ou orcamento.id).
@@ -2239,11 +2249,14 @@ model TinyDocument {
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
   organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  integration  TinyIntegration @relation(fields: [integrationId], references: [id], onDelete: Restrict)
   contact      Contact?        @relation(fields: [contactId], references: [id], onDelete: SetNull)
   capiEvents   MetaCapiEvent[]
   receipts     TinyReceipt[]
 
-  @@unique([organizationId, kind, tinyId], name: "uq_tinydoc_org_kind_tinyid")
+  /// O id do Tiny só é único DENTRO de uma conta (duas empresas podem ter o pedido 123).
+  @@unique([integrationId, kind, tinyId], name: "uq_tinydoc_integ_kind_tinyid")
+  @@index([organizationId, integrationId], name: "idx_tinydoc_org_integ")
   @@index([organizationId, contactId], name: "idx_tinydoc_org_contact")
   @@index([organizationId, kind], name: "idx_tinydoc_org_kind")
   @@map("tiny_documents")

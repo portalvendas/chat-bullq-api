@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { accountNumberTag, primaryTinyIntegrationId } from '../../../common/tiny-account.util';
 import { PrismaService } from '../../../database/prisma.service';
 import { MetaCapiHttpClient, CapiEvent } from './meta-capi.http-client';
 import {
@@ -385,6 +386,7 @@ export class MetaCapiService {
       natureza: true,
       matchedBy: true,
       matchManual: true,
+      integrationId: true,
     } as const;
 
     const pedidos = cfg.purchaseSituacoes.length
@@ -554,13 +556,24 @@ export class MetaCapiService {
       custom_data.content_ids = contents.map((c) => c.id);
       custom_data.num_items = contents.reduce((s, c) => s + (c.quantity || 0), 0);
     }
-    if (doc.numero) custom_data.order_id = doc.numero;
+    if (doc.numero) {
+      custom_data.order_id = `${accountNumberTag(
+        (doc as any).integrationId,
+        await primaryTinyIntegrationId(this.prisma, organizationId),
+      )}${doc.numero}`;
+    }
 
     // event_id determinístico no esquema do Kortia (KORTIA-PED-<numero> /
     // KORTIA-ORC-<numero>) — para o Pixel do site poder deduplicar mandando o
     // MESMO id. Sem número (raro), cai no id interno do documento.
+    // Outra empresa (conta do Tiny ≠ principal) ganha a marca da conta antes do
+    // número — o pedido 1965 da empresa B não colide com o 1965 da empresa A.
     const prefix = doc.kind === 'PEDIDO' ? 'PED' : 'ORC';
-    const eventId = `KORTIA-${prefix}-${doc.numero ?? doc.id}`;
+    const tag = accountNumberTag(
+      (doc as any).integrationId,
+      await primaryTinyIntegrationId(this.prisma, organizationId),
+    );
+    const eventId = `KORTIA-${prefix}-${tag}${doc.numero ?? doc.id}`;
 
     // Venda de lead que veio da LP (com dados de navegador) → "website", pra
     // entrar nas colunas/otimização das campanhas de site. Senão, CRM.

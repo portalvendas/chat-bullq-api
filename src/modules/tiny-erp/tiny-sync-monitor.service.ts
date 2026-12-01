@@ -48,6 +48,8 @@ export class TinySyncMonitorService implements OnModuleInit, OnModuleDestroy {
       const integs = await this.prisma.tinyIntegration.findMany({
         where: { status: 'active' },
         select: {
+          id: true,
+          label: true,
           organizationId: true,
           lastPedidosSyncAt: true,
           lastError: true,
@@ -55,18 +57,19 @@ export class TinySyncMonitorService implements OnModuleInit, OnModuleDestroy {
         },
       });
       const now = Date.now();
+      // Uma org pode ter várias contas do Tiny: o alerta é POR CONTA.
       for (const i of integs) {
         const last = i.lastPedidosSyncAt?.getTime() ?? 0;
         const stale = now - last > STALE_MS;
-        const prev = this.alerted.get(i.organizationId);
+        const prev = this.alerted.get(i.id);
 
         if (stale) {
           if (prev && now - prev < REALERT_MS) continue;
-          this.alerted.set(i.organizationId, now);
+          this.alerted.set(i.id, now);
           await this.notify(i.organizationId, {
-            subject: `[Kortia] Sincronização do Tiny parada há ${hours(now - last)}`,
+            subject: `[Kortia] Sincronização do Tiny (${i.label ?? 'Tiny'}) parada há ${hours(now - last)}`,
             body:
-              `A sincronização do Tiny da organização ${esc(i.organization?.name ?? '')} não roda com sucesso desde ` +
+              `A sincronização da conta do Tiny "${esc(i.label ?? 'Tiny')}" da organização ${esc(i.organization?.name ?? '')} não roda com sucesso desde ` +
               `${last ? fmt(i.lastPedidosSyncAt!) : 'nunca'}.<br><br>` +
               `Enquanto ela estiver parada, vendas (Purchase), orçamentos (AddToCart) e leads qualificados ` +
               `<b>não são enviados à Meta</b> e o painel de Pedidos &amp; Orçamentos não atualiza.<br><br>` +
@@ -74,9 +77,9 @@ export class TinySyncMonitorService implements OnModuleInit, OnModuleDestroy {
               `Verifique em Configurações → Integrações (Tiny) se a conexão está ativa e rode "Sincronizar agora".`,
           });
         } else if (prev) {
-          this.alerted.delete(i.organizationId);
+          this.alerted.delete(i.id);
           await this.notify(i.organizationId, {
-            subject: '[Kortia] Sincronização do Tiny normalizada',
+            subject: `[Kortia] Sincronização do Tiny (${i.label ?? 'Tiny'}) normalizada`,
             body: `A sincronização do Tiny voltou a rodar (último sucesso: ${fmt(i.lastPedidosSyncAt!)}). Os envios à Meta foram retomados.`,
           });
         }

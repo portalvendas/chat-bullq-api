@@ -29,17 +29,18 @@ export class TinyHttpClient {
   private readonly client: AxiosInstance;
 
   // Throttle proativo: o Tiny limita ~120 req/min POR CONTA (compartilhado
-  // entre apps). Serializamos as chamadas com um intervalo mínimo pra não
-  // estourar. `nextAllowedAt` é o instante em que a próxima request pode sair.
+  // entre apps). Serializamos as chamadas de CADA conta com um intervalo
+  // mínimo; contas diferentes (empresas diferentes) têm limites independentes.
+  // `nextAllowedAt[integrationId]` = instante em que a próxima request pode sair.
   private static readonly MIN_INTERVAL_MS = 650; // ~92 req/min, folga de segurança
-  private nextAllowedAt = 0;
+  private readonly nextAllowedAt = new Map<string, number>();
 
-  private async throttle(): Promise<void> {
+  private async throttle(integrationId: string): Promise<void> {
     const now = Date.now();
-    const wait = this.nextAllowedAt - now;
+    const next = this.nextAllowedAt.get(integrationId) ?? 0;
+    const wait = next - now;
+    this.nextAllowedAt.set(integrationId, Math.max(now, next) + TinyHttpClient.MIN_INTERVAL_MS);
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-    this.nextAllowedAt =
-      Math.max(now, this.nextAllowedAt) + TinyHttpClient.MIN_INTERVAL_MS;
   }
 
   constructor(
@@ -69,7 +70,7 @@ export class TinyHttpClient {
     return { clientId, clientSecret, redirectUri };
   }
 
-  /** URL de consentimento OAuth. `state` carrega o organizationId (assinado no service). */
+  /** URL de consentimento OAuth. `state` carrega org + integração (assinado no service). */
   buildAuthorizeUrl(state: string): string {
     const { clientId, redirectUri } = this.creds();
     const params = new URLSearchParams({
@@ -120,13 +121,13 @@ export class TinyHttpClient {
   }
 
   /**
-   * Garante um access_token válido para a org: refresha quando faltam <60s.
-   * Persiste os novos tokens na TinyIntegration. Lança se não houver conexão
-   * ativa / refresh_token.
+   * Garante um access_token válido para a CONTA (integração): refresha quando
+   * faltam <60s. Persiste os novos tokens na TinyIntegration. Lança se não
+   * houver conexão ativa / refresh_token.
    */
-  private async ensureAccessToken(organizationId: string): Promise<string> {
+  private async ensureAccessToken(integrationId: string): Promise<string> {
     const integ = await this.prisma.tinyIntegration.findUnique({
-      where: { organizationId },
+      where: { id: integrationId },
     });
     if (!integ || integ.status === 'revoked' || !integ.accessToken) {
       throw new TinyApiError(401, 'Integração Tiny não conectada');
@@ -141,12 +142,12 @@ export class TinyHttpClient {
       throw new TinyApiError(401, 'Integração Tiny sem refresh_token');
     }
     const data = await this.refresh(integ.refreshToken);
-    const updated = await this.persistTokens(organizationId, data);
+    const updated = await this.persistTokens(integrationId, data);
     return updated.accessToken!;
   }
 
   /** Persiste tokens (usado no callback e no refresh). Marca a integração ativa. */
-  async persistTokens(organizationId: string, data: TinyTokenResponse) {
+  async persistTokens(integrationId: string, data: TinyTokenResponse) {
     const now = Date.now();
     const expiresAt = data.expires_in
       ? new Date(now + Number(data.expires_in) * 1000)
@@ -155,7 +156,7 @@ export class TinyHttpClient {
       ? new Date(now + Number(data.refresh_expires_in) * 1000)
       : null;
     return this.prisma.tinyIntegration.update({
-      where: { organizationId },
+      where: { id: integrationId },
       data: {
         status: 'active',
         accessToken: data.access_token,
@@ -168,23 +169,23 @@ export class TinyHttpClient {
   }
 
   /**
-   * Chamada GET autenticada à API v3, escopada a uma org. Refresha e re-tenta
-   * 1x em 401; faz backoff simples em 429/5xx (até 3 tentativas). Retorna o
-   * corpo JSON já parseado.
+   * Chamada GET autenticada à API v3, escopada a UMA conta do Tiny
+   * (integrationId). Refresha e re-tenta 1x em 401; faz backoff simples em
+   * 429/5xx. Retorna o corpo JSON já parseado.
    */
   async get<T = any>(
-    organizationId: string,
+    integrationId: string,
     path: string,
     params?: Record<string, any>,
   ): Promise<T> {
-    let token = await this.ensureAccessToken(organizationId);
+    let token = await this.ensureAccessToken(integrationId);
     const url = `${this.apiBase}/${path.replace(/^\//, '')}`;
 
     const maxAttempts = 5;
     let lastErr: any;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        await this.throttle();
+        await this.throttle(integrationId);
         const { data } = await this.client.get(url, {
           params,
           headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
@@ -196,11 +197,11 @@ export class TinyHttpClient {
         if (status === 401 && attempt === 1) {
           // Token pode ter expirado no meio — força refresh e re-tenta.
           const integ = await this.prisma.tinyIntegration.findUnique({
-            where: { organizationId },
+            where: { id: integrationId },
           });
           if (integ?.refreshToken) {
             const data = await this.refresh(integ.refreshToken);
-            const up = await this.persistTokens(organizationId, data);
+            const up = await this.persistTokens(integrationId, data);
             token = up.accessToken!;
             continue;
           }
@@ -211,7 +212,7 @@ export class TinyHttpClient {
           const h = err?.response?.headers ?? {};
           const resetS = Number(h['x-ratelimit-reset'] ?? h['retry-after'] ?? 3);
           const waitMs = (Number.isFinite(resetS) ? Math.min(resetS, 65) : 3) * 1000 + 1000;
-          this.nextAllowedAt = Date.now() + waitMs;
+          this.nextAllowedAt.set(integrationId, Date.now() + waitMs);
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
@@ -237,10 +238,10 @@ export class TinyHttpClient {
    * (nome, cpfCnpj, telefone/celular, email) — suficiente pro match.
    */
   listarPedidos(
-    organizationId: string,
+    integrationId: string,
     params: { offset?: number; limit?: number; dataAtualizacao?: string },
   ): Promise<TinyPaginated<any>> {
-    return this.get(organizationId, 'pedidos', {
+    return this.get(integrationId, 'pedidos', {
       offset: params.offset ?? 0,
       limit: params.limit ?? 100,
       ...(params.dataAtualizacao ? { dataAtualizacao: params.dataAtualizacao } : {}),
@@ -254,10 +255,10 @@ export class TinyHttpClient {
    * o cliente completo vem por getContato.
    */
   listarOrcamentos(
-    organizationId: string,
+    integrationId: string,
     params: { offset?: number; limit?: number; dataInicio?: string; dataFim?: string },
   ): Promise<TinyPaginated<any>> {
-    return this.get(organizationId, 'orcamentos', {
+    return this.get(integrationId, 'orcamentos', {
       offset: params.offset ?? 0,
       limit: params.limit ?? 100,
       ...(params.dataInicio ? { dataInicio: params.dataInicio } : {}),
@@ -266,24 +267,24 @@ export class TinyHttpClient {
   }
 
   /** Detalhe de um contato do Tiny — pra resolver cliente do orçamento. */
-  getContato(organizationId: string, contatoId: string | number): Promise<any> {
-    return this.get(organizationId, `contatos/${contatoId}`);
+  getContato(integrationId: string, contatoId: string | number): Promise<any> {
+    return this.get(integrationId, `contatos/${contatoId}`);
   }
 
   /** Detalhe de um pedido — inclui os `itens` (a listagem não traz). */
-  getPedido(organizationId: string, pedidoId: string | number): Promise<any> {
-    return this.get(organizationId, `pedidos/${pedidoId}`);
+  getPedido(integrationId: string, pedidoId: string | number): Promise<any> {
+    return this.get(integrationId, `pedidos/${pedidoId}`);
   }
 
   /** Detalhe de um orçamento (proposta) — inclui os `itens`. */
-  getOrcamento(organizationId: string, orcamentoId: string | number): Promise<any> {
-    return this.get(organizationId, `orcamentos/${orcamentoId}`);
+  getOrcamento(integrationId: string, orcamentoId: string | number): Promise<any> {
+    return this.get(integrationId, `orcamentos/${orcamentoId}`);
   }
 
   /** Dados da conta conectada (best-effort, pra rotular a integração). */
-  async getContaEmpresa(organizationId: string): Promise<any | null> {
+  async getContaEmpresa(integrationId: string): Promise<any | null> {
     try {
-      return await this.get(organizationId, 'info');
+      return await this.get(integrationId, 'info');
     } catch {
       return null;
     }

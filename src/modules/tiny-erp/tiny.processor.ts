@@ -22,15 +22,18 @@ export class TinyProcessor extends WorkerHost {
   }
 
   async process(_job: Job): Promise<{ orgs: number }> {
+    // Uma org pode ter VÁRIAS contas do Tiny: o syncNow da org percorre todas.
     const integs = await this.prisma.tinyIntegration.findMany({
       where: { status: 'active' },
       select: { organizationId: true },
+      distinct: ['organizationId'],
     });
     for (const { organizationId } of integs) {
       try {
         const r = await this.service.syncNow(organizationId, { reconcile: true });
         this.logger.log(
-          `tiny_sync org=${organizationId} pedidos=${r.pedidos} orcamentos=${r.orcamentos}`,
+          `tiny_sync org=${organizationId} contas=${r.accounts} pedidos=${r.pedidos} orcamentos=${r.orcamentos}` +
+            (r.errors.length ? ` erros=${r.errors.join(' | ')}` : ''),
         );
       } catch (err: any) {
         this.logger.warn(

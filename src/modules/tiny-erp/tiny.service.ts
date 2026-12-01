@@ -103,60 +103,176 @@ export class TinyService {
 
   // ── OAuth ──────────────────────────────────────────────────────────
 
-  /** Inicia o OAuth: garante a linha de integração e devolve a URL de consentimento. */
-  async startOAuth(organizationId: string): Promise<{ url: string }> {
-    await this.prisma.tinyIntegration.upsert({
-      where: { organizationId },
-      create: { organizationId, status: 'pending' },
-      update: {},
-    });
-    const state = this.signState(organizationId);
-    return { url: this.http.buildAuthorizeUrl(state) };
-  }
+  // ── Contas do Tiny (uma por empresa/ERP) ─────────────────────────────
 
-  /** Callback do OAuth: valida o state, troca o code por tokens e ativa. */
-  async handleCallback(code: string, state: string): Promise<{ organizationId: string }> {
-    const organizationId = this.verifyState(state);
-    if (!organizationId) throw new BadRequestException('State inválido');
-    await this.prisma.tinyIntegration.upsert({
-      where: { organizationId },
-      create: { organizationId, status: 'pending' },
-      update: {},
-    });
-    const tokens = await this.http.exchangeCode(code);
-    await this.http.persistTokens(organizationId, tokens);
-    // Nome da conta (best-effort).
-    const info = await this.http.getContaEmpresa(organizationId);
-    const accountName = info?.nome || info?.razaoSocial || info?.nomeFantasia || null;
-    if (accountName) {
-      await this.prisma.tinyIntegration.update({
+  /**
+   * Inicia o OAuth de UMA conta do Tiny.
+   *  - `integrationId`: reconecta essa conta;
+   *  - `label` sem id: cria uma NOVA conta (outra empresa/ERP);
+   *  - nada: retrocompat — reconecta a 1ª conta da org (ou cria a primeira).
+   * O `state` assinado carrega `org|integrationId`.
+   * @example startOAuth(org, { label: "Empresa B" }) → { url, integrationId }
+   */
+  async startOAuth(
+    organizationId: string,
+    opts?: { integrationId?: string; label?: string },
+  ): Promise<{ url: string; integrationId: string }> {
+    const label = opts?.label?.trim() || null;
+    let integ = opts?.integrationId
+      ? await this.prisma.tinyIntegration.findFirst({
+          where: { id: opts.integrationId, organizationId },
+        })
+      : null;
+    if (opts?.integrationId && !integ) throw new BadRequestException('Conta do Tiny não encontrada');
+    if (!integ && !label) {
+      integ = await this.prisma.tinyIntegration.findFirst({
         where: { organizationId },
-        data: { accountName },
+        orderBy: { createdAt: 'asc' },
       });
     }
-    return { organizationId };
+    if (!integ) {
+      integ = await this.prisma.tinyIntegration.create({
+        data: { organizationId, status: 'pending', label },
+      });
+    } else if (label && label !== integ.label) {
+      integ = await this.prisma.tinyIntegration.update({ where: { id: integ.id }, data: { label } });
+    }
+    const state = this.signState(`${organizationId}|${integ.id}`);
+    return { url: this.http.buildAuthorizeUrl(state), integrationId: integ.id };
   }
 
-  async getStatus(organizationId: string) {
-    const integ = await this.prisma.tinyIntegration.findUnique({
-      where: { organizationId },
+  /**
+   * Callback do OAuth: valida o state, troca o code por tokens e ativa A CONTA.
+   * Recusa conectar a MESMA conta do Tiny duas vezes (mesmo CNPJ/CPF já ativo
+   * em outra integração da org) — evita pedidos duplicados.
+   */
+  async handleCallback(code: string, state: string): Promise<{ organizationId: string; integrationId: string }> {
+    const payload = this.verifyState(state);
+    if (!payload) throw new BadRequestException('State inválido');
+    const [organizationId, stateIntegId] = payload.split('|');
+    // State antigo (só org): cai na 1ª conta da org.
+    const integ = stateIntegId
+      ? await this.prisma.tinyIntegration.findFirst({ where: { id: stateIntegId, organizationId } })
+      : await this.prisma.tinyIntegration.findFirst({ where: { organizationId }, orderBy: { createdAt: 'asc' } });
+    if (!integ) throw new BadRequestException('Conta do Tiny não encontrada');
+
+    const tokens = await this.http.exchangeCode(code);
+    await this.http.persistTokens(integ.id, tokens);
+    const info = await this.http.getContaEmpresa(integ.id);
+    const accountName = info?.nomeFantasia || info?.razaoSocial || info?.nome || null;
+    const accountKey =
+      this.digits(info?.cpfCnpj ?? info?.cnpj ?? info?.cpf ?? null) || (info?.id != null ? `id:${info.id}` : null);
+
+    if (accountKey) {
+      const dup = await this.prisma.tinyIntegration.findFirst({
+        where: { organizationId, accountKey, id: { not: integ.id }, status: 'active' },
+        select: { label: true, accountName: true },
+      });
+      if (dup) {
+        await this.prisma.tinyIntegration.update({
+          where: { id: integ.id },
+          data: {
+            status: 'error',
+            accessToken: null,
+            refreshToken: null,
+            lastError: `Esta conta do Tiny já está conectada como "${dup.label ?? dup.accountName ?? 'Tiny'}". Entre no Tiny com a conta da outra empresa e conecte de novo.`,
+          },
+        });
+        throw new BadRequestException('Conta do Tiny já conectada');
+      }
+    }
+    await this.prisma.tinyIntegration.update({
+      where: { id: integ.id },
+      data: {
+        ...(accountName ? { accountName } : {}),
+        ...(accountKey ? { accountKey } : {}),
+        ...(integ.label ? {} : { label: accountName ?? 'Tiny' }),
+      },
     });
-    if (!integ) return { connected: false as const };
+    return { organizationId, integrationId: integ.id };
+  }
+
+  /** Contas do Tiny da org (para a tela de integrações e o filtro "Empresa"). */
+  async listAccounts(organizationId: string) {
+    const rows = await this.prisma.tinyIntegration.findMany({
+      where: { organizationId },
+      orderBy: { createdAt: 'asc' },
+      select: {
+        id: true,
+        label: true,
+        accountName: true,
+        status: true,
+        lastPedidosSyncAt: true,
+        lastOrcamentosSyncAt: true,
+        lastError: true,
+        createdAt: true,
+        _count: { select: { documents: true } },
+      },
+    });
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label || r.accountName || 'Tiny',
+      accountName: r.accountName,
+      status: r.status,
+      connected: r.status === 'active',
+      lastPedidosSyncAt: r.lastPedidosSyncAt,
+      lastOrcamentosSyncAt: r.lastOrcamentosSyncAt,
+      lastError: r.lastError,
+      documents: r._count.documents,
+    }));
+  }
+
+  /**
+   * Estado das conexões. Campos de topo = conta principal (retrocompat com a
+   * tela antiga); `accounts` = todas as contas.
+   */
+  async getStatus(organizationId: string) {
+    const accounts = await this.listAccounts(organizationId);
+    if (!accounts.length) return { connected: false as const, accounts };
+    const primary = accounts.find((a) => a.connected) ?? accounts[0];
     return {
-      connected: integ.status === 'active',
-      status: integ.status,
-      accountName: integ.accountName,
-      lastPedidosSyncAt: integ.lastPedidosSyncAt,
-      lastOrcamentosSyncAt: integ.lastOrcamentosSyncAt,
-      lastError: integ.lastError,
+      connected: accounts.some((a) => a.connected),
+      status: primary.status,
+      accountName: primary.accountName,
+      lastPedidosSyncAt: primary.lastPedidosSyncAt,
+      lastOrcamentosSyncAt: primary.lastOrcamentosSyncAt,
+      lastError: primary.lastError,
+      accounts,
     };
   }
 
-  async disconnect(organizationId: string): Promise<void> {
+  /** Desconecta UMA conta (ou todas, sem id). Os documentos já importados ficam. */
+  async disconnect(organizationId: string, integrationId?: string): Promise<void> {
     await this.prisma.tinyIntegration.updateMany({
-      where: { organizationId },
+      where: { organizationId, ...(integrationId ? { id: integrationId } : {}) },
       data: { status: 'revoked', accessToken: null, refreshToken: null },
     });
+  }
+
+  /** Renomeia a empresa exibida no CRM. */
+  async renameAccount(organizationId: string, integrationId: string, label: string) {
+    const name = String(label ?? '').trim().slice(0, 80);
+    if (!name) throw new BadRequestException('Informe o nome da empresa');
+    const r = await this.prisma.tinyIntegration.updateMany({
+      where: { id: integrationId, organizationId },
+      data: { label: name },
+    });
+    if (!r.count) throw new BadRequestException('Conta do Tiny não encontrada');
+    return { ok: true };
+  }
+
+  /** Remove uma conta que NUNCA importou documentos (ex.: conexão abandonada). */
+  async removeAccount(organizationId: string, integrationId: string) {
+    const integ = await this.prisma.tinyIntegration.findFirst({
+      where: { id: integrationId, organizationId },
+      select: { id: true, _count: { select: { documents: true } } },
+    });
+    if (!integ) throw new BadRequestException('Conta do Tiny não encontrada');
+    if (integ._count.documents > 0) {
+      throw new BadRequestException('Esta conta já tem pedidos/orçamentos importados — use Desconectar.');
+    }
+    await this.prisma.tinyIntegration.delete({ where: { id: integrationId } });
+    return { ok: true };
   }
 
   private stateSecret(): string {
@@ -166,115 +282,97 @@ export class TinyService {
       'tiny-state'
     );
   }
-  private signState(organizationId: string): string {
+  /** Assina o payload do state OAuth ("org|integrationId"). */
+  private signState(payload: string): string {
     const sig = crypto
       .createHmac('sha256', this.stateSecret())
-      .update(organizationId)
+      .update(payload)
       .digest('base64url');
-    return `${Buffer.from(organizationId).toString('base64url')}.${sig}`;
+    return `${Buffer.from(payload).toString('base64url')}.${sig}`;
   }
   private verifyState(state: string): string | null {
     const [b64, sig] = (state || '').split('.');
     if (!b64 || !sig) return null;
-    const organizationId = Buffer.from(b64, 'base64url').toString('utf8');
+    const payload = Buffer.from(b64, 'base64url').toString('utf8');
     const expected = crypto
       .createHmac('sha256', this.stateSecret())
-      .update(organizationId)
+      .update(payload)
       .digest('base64url');
+    if (Buffer.from(sig).length !== Buffer.from(expected).length) return null;
     return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))
-      ? organizationId
+      ? payload
       : null;
   }
 
   // ── Sync ───────────────────────────────────────────────────────────
 
   /**
-   * Sincroniza pedidos e orçamentos da org: incremental por data, casa cada
-   * documento com um Contact e faz upsert em TinyDocument. Best-effort e
-   * idempotente — reexecutar não duplica (unique org+kind+tinyId).
+   * Sincroniza TODAS as contas do Tiny ativas da org (uma por empresa/ERP).
+   * Por conta: pedidos e orçamentos incrementais + reconciliação de exclusões
+   * (cada conta com seus watermarks e seu erro). Depois, UMA vez para a org:
+   * enriquecimentos, religações por evidência e envios à Meta (CAPI).
+   * Falha numa conta não impede as outras; só lança se TODAS falharem.
+   * Idempotente — unique (conta + tipo + id do Tiny).
+   * @example await syncNow(org) // → { pedidos: 12, orcamentos: 30, accounts: 2 }
    */
   async syncNow(
     organizationId: string,
-    opts?: { reconcile?: boolean },
-  ): Promise<{ pedidos: number; orcamentos: number }> {
-    const integ = await this.prisma.tinyIntegration.findUnique({
-      where: { organizationId },
+    opts?: { reconcile?: boolean; integrationId?: string },
+  ): Promise<{ pedidos: number; orcamentos: number; accounts: number; errors: string[] }> {
+    const integs = await this.prisma.tinyIntegration.findMany({
+      where: {
+        organizationId,
+        status: 'active',
+        ...(opts?.integrationId ? { id: opts.integrationId } : {}),
+      },
+      orderBy: { createdAt: 'asc' },
     });
-    if (!integ || integ.status !== 'active') {
+    if (!integs.length) {
       throw new BadRequestException('Integração Tiny não conectada');
     }
 
     let pedidos = 0;
     let orcamentos = 0;
+    const errors: string[] = [];
+    for (const integ of integs) {
+      try {
+        const r = await this.syncAccount(organizationId, integ, opts);
+        pedidos += r.pedidos;
+        orcamentos += r.orcamentos;
+      } catch (err: any) {
+        const who = integ.label ?? integ.accountName ?? integ.id;
+        errors.push(`${who}: ${err?.message ?? err}`);
+        this.logger.warn(`tiny_sync conta=${who} org=${organizationId} falhou: ${err?.message ?? err}`);
+      }
+    }
+    if (errors.length === integs.length) {
+      throw new BadRequestException(`Sincronização do Tiny falhou: ${errors.join(' | ')}`);
+    }
+
+    await this.afterSync(organizationId);
+    return { pedidos, orcamentos, accounts: integs.length, errors };
+  }
+
+  /** Sync de UMA conta do Tiny: pedidos, orçamentos, reconciliação e watermarks. */
+  private async syncAccount(
+    organizationId: string,
+    integ: { id: string; lastPedidosSyncAt: Date | null; lastOrcamentosSyncAt: Date | null },
+    opts?: { reconcile?: boolean },
+  ): Promise<{ pedidos: number; orcamentos: number }> {
     try {
-      pedidos = await this.syncPedidos(organizationId, integ.lastPedidosSyncAt);
-      orcamentos = await this.syncOrcamentos(organizationId, integ.lastOrcamentosSyncAt);
-      // Enriquecimento sob demanda (natureza do pedido + vendedor do orçamento),
-      // lote pequeno por rodada pra respeitar o rate limit do Tiny (120/min) —
-      // o cron (15min) completa o resto ao longo dos ciclos. Isolado: falha
-      // aqui NÃO derruba o sync nem impede o avanço dos watermarks.
-      try {
-        await this.enrichDetails(organizationId, 40);
-      } catch (err: any) {
-        this.logger.warn(`enrichDetails falhou (best-effort): ${err?.message ?? err}`);
-      }
-      // Frete dos pedidos (base da comissão = valor − frete). Lote pequeno.
-      try {
-        await this.enrichFreight(organizationId, { limit: 30 });
-      } catch (err: any) {
-        this.logger.warn(`enrichFreight falhou (best-effort): ${err?.message ?? err}`);
-      }
-      // Enriquece os leads vinculados com e-mail/CPF/endereço dos documentos.
-      try {
-        const en = await this.enrichLinkedContacts(organizationId, { limit: 500 });
-        if (en.enriched > 0) {
-          this.logger.log(
-            `enrichLinkedContacts: ${en.enriched}/${en.scanned} leads enriquecidos`,
-          );
-        }
-      } catch (err: any) {
-        this.logger.warn(`enrichLinkedContacts falhou (best-effort): ${err?.message ?? err}`);
-      }
-      // Vínculo por EVIDÊNCIA (antes do envio à Meta), 1x/hora por org. A 1ª
-      // rodada após subir a API varre 150 dias (backfill); depois, 30 dias.
-      //  1) número do orçamento/pedido citado na conversa do lead;
-      //  2) nome + vendedor do card + janela de tempo.
-      const lastEv = evidenceLastRunAt.get(organizationId);
-      if (!lastEv || Date.now() - lastEv > EVIDENCE_THROTTLE_MS) {
-        evidenceLastRunAt.set(organizationId, Date.now());
-        const days = lastEv ? 30 : 150;
-        try {
-          const n = await this.relinkByConversationMention(organizationId, days);
-          if (n > 0) this.logger.log(`relinkByConversationMention: ${n} documento(s) ligados pela conversa`);
-        } catch (err: any) {
-          this.logger.warn(`relinkByConversationMention falhou (best-effort): ${err?.message ?? err}`);
-        }
-        try {
-          const n = await this.relinkByNameAndSeller(organizationId, days, lastEv ? 200 : 2000);
-          if (n > 0) this.logger.log(`relinkByNameAndSeller: ${n} documento(s) ligados por nome+vendedor`);
-        } catch (err: any) {
-          this.logger.warn(`relinkByNameAndSeller falhou (best-effort): ${err?.message ?? err}`);
-        }
-      }
-      // Religa documentos do MESMO cliente do Tiny ao contato já ligado de forma
-      // forte (CPF/telefone/e-mail/conversa/manual) — antes do envio à Meta.
-      try {
-        const n = await this.relinkBySameTinyContact(organizationId);
-        if (n > 0) this.logger.log(`relinkBySameTinyContact: ${n} documento(s) religados`);
-      } catch (err: any) {
-        this.logger.warn(`relinkBySameTinyContact falhou (best-effort): ${err?.message ?? err}`);
-      }
-      // Reconciliação de exclusões (throttle 2h) — SÓ no sync em background
-      // (cron). Fora do caminho manual pra não somar ao timeout da request.
+      const pedidos = await this.syncPedidos(organizationId, integ.id, integ.lastPedidosSyncAt);
+      const orcamentos = await this.syncOrcamentos(organizationId, integ.id, integ.lastOrcamentosSyncAt);
+      // Reconciliação de exclusões (throttle 2h por CONTA) — SÓ no sync em
+      // background (cron). Fora do caminho manual pra não estourar o timeout.
       if (opts?.reconcile) {
         try {
-          const last = reconcileLastRunAt.get(organizationId) ?? 0;
+          const last = reconcileLastRunAt.get(integ.id) ?? 0;
           if (Date.now() - last > RECONCILE_THROTTLE_MS) {
-            reconcileLastRunAt.set(organizationId, Date.now());
-            const rec = await this.reconcileDeletedPedidos(organizationId);
+            reconcileLastRunAt.set(integ.id, Date.now());
+            const rec = await this.reconcileAccount(organizationId, integ.id);
             if (rec.removed > 0) {
               this.logger.log(
-                `reconcileDeleted org=${organizationId} removeu ${rec.removed} pedido(s) orfao(s)`,
+                `reconcileDeleted org=${organizationId} conta=${integ.id} removeu ${rec.removed} documento(s) orfao(s)`,
               );
             }
           }
@@ -282,43 +380,95 @@ export class TinyService {
           this.logger.warn(`reconcileDeleted falhou (best-effort): ${err?.message ?? err}`);
         }
       }
-      // Meta CAPI: emite Purchase/AddToCart pros documentos que casam com a
-      // config (no-op se desligado). Isolado — nunca derruba o sync.
-      try {
-        await this.metaCapi.emitPending(organizationId);
-      } catch (err: any) {
-        this.logger.warn(`CAPI emitPending falhou (best-effort): ${err?.message ?? err}`);
-      }
-      // Lead qualificado (mesmo critério do dashboard) — roda depois do sync
-      // pra já enxergar orçamentos/pedidos novos. No-op se desligado.
-      try {
-        await this.metaCapiLeads.emitQualifiedLeads(organizationId);
-      } catch (err: any) {
-        this.logger.warn(`CAPI qualified leads falhou (best-effort): ${err?.message ?? err}`);
-      }
       await this.prisma.tinyIntegration.update({
-        where: { organizationId },
-        data: {
-          lastPedidosSyncAt: new Date(),
-          lastOrcamentosSyncAt: new Date(),
-          lastError: null,
-        },
+        where: { id: integ.id },
+        data: { lastPedidosSyncAt: new Date(), lastOrcamentosSyncAt: new Date(), lastError: null },
       });
+      return { pedidos, orcamentos };
     } catch (err: any) {
-      await this.prisma.tinyIntegration.update({
-        where: { organizationId },
-        data: { lastError: String(err?.message ?? err).slice(0, 500) },
-      });
+      await this.prisma.tinyIntegration
+        .update({ where: { id: integ.id }, data: { lastError: String(err?.message ?? err).slice(0, 500) } })
+        .catch(() => undefined);
       throw err;
     }
-    return { pedidos, orcamentos };
+  }
+
+  /**
+   * Passos da ORG depois de sincronizar as contas (todos best-effort e
+   * isolados): enriquecimento (natureza/vendedor/frete) via detalhe do Tiny de
+   * cada documento, enriquecimento dos leads, religações por evidência e envio
+   * à Meta (Purchase/AddToCart + lead qualificado).
+   */
+  private async afterSync(organizationId: string): Promise<void> {
+    // Enriquecimento sob demanda (natureza do pedido + vendedor do orçamento),
+    // lote pequeno por rodada pra respeitar o rate limit do Tiny.
+    try {
+      await this.enrichDetails(organizationId, 40);
+    } catch (err: any) {
+      this.logger.warn(`enrichDetails falhou (best-effort): ${err?.message ?? err}`);
+    }
+    // Frete dos pedidos (base da comissão = valor − frete). Lote pequeno.
+    try {
+      await this.enrichFreight(organizationId, { limit: 30 });
+    } catch (err: any) {
+      this.logger.warn(`enrichFreight falhou (best-effort): ${err?.message ?? err}`);
+    }
+    // Enriquece os leads vinculados com e-mail/CPF/endereço dos documentos.
+    try {
+      const en = await this.enrichLinkedContacts(organizationId, { limit: 500 });
+      if (en.enriched > 0) {
+        this.logger.log(`enrichLinkedContacts: ${en.enriched}/${en.scanned} leads enriquecidos`);
+      }
+    } catch (err: any) {
+      this.logger.warn(`enrichLinkedContacts falhou (best-effort): ${err?.message ?? err}`);
+    }
+    // Vínculo por EVIDÊNCIA (antes do envio à Meta), 1x/hora por org. A 1ª
+    // rodada após subir a API varre 150 dias (backfill); depois, 30 dias.
+    const lastEv = evidenceLastRunAt.get(organizationId);
+    if (!lastEv || Date.now() - lastEv > EVIDENCE_THROTTLE_MS) {
+      evidenceLastRunAt.set(organizationId, Date.now());
+      const days = lastEv ? 30 : 150;
+      try {
+        const n = await this.relinkByConversationMention(organizationId, days);
+        if (n > 0) this.logger.log(`relinkByConversationMention: ${n} documento(s) ligados pela conversa`);
+      } catch (err: any) {
+        this.logger.warn(`relinkByConversationMention falhou (best-effort): ${err?.message ?? err}`);
+      }
+      try {
+        const n = await this.relinkByNameAndSeller(organizationId, days, lastEv ? 200 : 2000);
+        if (n > 0) this.logger.log(`relinkByNameAndSeller: ${n} documento(s) ligados por nome+vendedor`);
+      } catch (err: any) {
+        this.logger.warn(`relinkByNameAndSeller falhou (best-effort): ${err?.message ?? err}`);
+      }
+    }
+    try {
+      const n = await this.relinkBySameTinyContact(organizationId);
+      if (n > 0) this.logger.log(`relinkBySameTinyContact: ${n} documento(s) religados`);
+    } catch (err: any) {
+      this.logger.warn(`relinkBySameTinyContact falhou (best-effort): ${err?.message ?? err}`);
+    }
+    // Meta CAPI: vendas/orçamentos de TODAS as empresas vão para o mesmo pixel.
+    try {
+      await this.metaCapi.emitPending(organizationId);
+    } catch (err: any) {
+      this.logger.warn(`CAPI emitPending falhou (best-effort): ${err?.message ?? err}`);
+    }
+    try {
+      await this.metaCapiLeads.emitQualifiedLeads(organizationId);
+    } catch (err: any) {
+      this.logger.warn(`CAPI qualified leads falhou (best-effort): ${err?.message ?? err}`);
+    }
   }
 
   private ymd(d: Date): string {
     return d.toISOString().slice(0, 10);
   }
 
-  private async syncPedidos(organizationId: string, since: Date | null): Promise<number> {
+  private async syncPedidos(
+    organizationId: string,
+    integrationId: string,
+    since: Date | null,
+  ): Promise<number> {
     // Overlap de 1 dia pra não perder nada por fuso/atraso. 1ª carga: 90 dias.
     const from = since
       ? new Date(since.getTime() - 24 * 3600 * 1000)
@@ -333,7 +483,7 @@ export class TinyService {
     // cliente e respeita o rate limit de 120/min.
     const contatoCache = new Map<string, any>();
     while (offset < total) {
-      const page = await this.http.listarPedidos(organizationId, {
+      const page = await this.http.listarPedidos(integrationId, {
         offset,
         limit,
         dataAtualizacao,
@@ -341,7 +491,7 @@ export class TinyService {
       const itens = page.itens ?? [];
       total = page.paginacao?.total ?? itens.length;
       for (const p of itens) {
-        await this.upsertPedido(organizationId, p, contatoCache);
+        await this.upsertPedido(organizationId, integrationId, p, contatoCache);
         count++;
       }
       if (itens.length < limit) break;
@@ -352,6 +502,7 @@ export class TinyService {
 
   private async upsertPedido(
     organizationId: string,
+    integrationId: string,
     p: any,
     contatoCache?: Map<string, any>,
   ): Promise<void> {
@@ -372,7 +523,7 @@ export class TinyService {
         if (contatoCache?.has(contatoId)) {
           full = contatoCache.get(contatoId);
         } else {
-          full = (await this.http.getContato(organizationId, contatoId)) ?? {};
+          full = (await this.http.getContato(integrationId, contatoId)) ?? {};
           contatoCache?.set(contatoId, full);
         }
         if (full && typeof full === 'object') {
@@ -417,8 +568,8 @@ export class TinyService {
     };
     await this.prisma.tinyDocument.upsert({
       where: {
-        uq_tinydoc_org_kind_tinyid: {
-          organizationId,
+        uq_tinydoc_integ_kind_tinyid: {
+          integrationId,
           kind: 'PEDIDO',
           tinyId: String(p.id),
         },
@@ -426,13 +577,13 @@ export class TinyService {
       // vendedor só é semeado na criação; no update é tratado à parte pra
       // respeitar edição manual (vendedorManual). natureza NÃO é sobrescrita
       // aqui (vem do enriquecimento).
-      create: { organizationId, kind: 'PEDIDO', tinyId: String(p.id), vendedor, ...common, ...matchFields },
+      create: { organizationId, integrationId, kind: 'PEDIDO', tinyId: String(p.id), vendedor, ...common, ...matchFields },
       update: common,
     });
     // Match automático só é (re)aplicado quando o vínculo NÃO foi feito à mão.
     await this.prisma.tinyDocument.updateMany({
       where: {
-        organizationId,
+        integrationId,
         kind: 'PEDIDO',
         tinyId: String(p.id),
         matchManual: false,
@@ -445,7 +596,7 @@ export class TinyService {
     // preserva o que já existe (inclusive a edição manual).
     if (vendedor) {
       await this.prisma.tinyDocument.updateMany({
-        where: { organizationId, kind: 'PEDIDO', tinyId: String(p.id), vendedorManual: false },
+        where: { integrationId, kind: 'PEDIDO', tinyId: String(p.id), vendedorManual: false },
         data: { vendedor },
       });
     }
@@ -457,7 +608,11 @@ export class TinyService {
     return !!s && MARKETPLACE_RE.test(s);
   }
 
-  private async syncOrcamentos(organizationId: string, since: Date | null): Promise<number> {
+  private async syncOrcamentos(
+    organizationId: string,
+    integrationId: string,
+    since: Date | null,
+  ): Promise<number> {
     const from = since
       ? new Date(since.getTime() - 24 * 3600 * 1000)
       : new Date(Date.now() - 90 * 24 * 3600 * 1000);
@@ -472,7 +627,7 @@ export class TinyService {
     let total = Infinity;
     let count = 0;
     while (offset < total) {
-      const page = await this.http.listarOrcamentos(organizationId, {
+      const page = await this.http.listarOrcamentos(integrationId, {
         offset,
         limit,
         dataInicio,
@@ -481,7 +636,7 @@ export class TinyService {
       const itens = page.itens ?? [];
       total = page.paginacao?.total ?? itens.length;
       for (const o of itens) {
-        await this.upsertOrcamento(organizationId, o, contatoCache);
+        await this.upsertOrcamento(organizationId, integrationId, o, contatoCache);
         count++;
       }
       if (itens.length < limit) break;
@@ -492,6 +647,7 @@ export class TinyService {
 
   private async upsertOrcamento(
     organizationId: string,
+    integrationId: string,
     o: any,
     cache: Map<string, any>,
   ): Promise<void> {
@@ -503,7 +659,7 @@ export class TinyService {
         cli = cache.get(contatoId);
       } else {
         try {
-          cli = (await this.http.getContato(organizationId, contatoId)) ?? {};
+          cli = (await this.http.getContato(integrationId, contatoId)) ?? {};
         } catch (err: any) {
           this.logger.warn(
             `Falha ao resolver contato Tiny #${contatoId}: ${err?.message ?? err}`,
@@ -527,14 +683,15 @@ export class TinyService {
     };
     await this.prisma.tinyDocument.upsert({
       where: {
-        uq_tinydoc_org_kind_tinyid: {
-          organizationId,
+        uq_tinydoc_integ_kind_tinyid: {
+          integrationId,
           kind: 'ORCAMENTO',
           tinyId: String(o.id),
         },
       },
       create: {
         organizationId,
+        integrationId,
         kind: 'ORCAMENTO',
         tinyId: String(o.id),
         numero: o?.numeroProposta != null ? String(o.numeroProposta) : null,
@@ -565,7 +722,7 @@ export class TinyService {
     // Match automático só (re)aplicado quando o vínculo NÃO foi feito à mão.
     await this.prisma.tinyDocument.updateMany({
       where: {
-        organizationId,
+        integrationId,
         kind: 'ORCAMENTO',
         tinyId: String(o.id),
         matchManual: false,
@@ -716,19 +873,21 @@ export class TinyService {
   async relinkBySameTinyContact(organizationId: string): Promise<number> {
     return this.prisma.$executeRaw`
       WITH strong AS (
-        SELECT tiny_contato_id, MIN(contact_id) AS contact_id
+        -- O id do cliente é da CONTA do Tiny: agrupa por conta + cliente.
+        SELECT integration_id, tiny_contato_id, MIN(contact_id) AS contact_id
         FROM tiny_documents
         WHERE organization_id = ${organizationId}
           AND tiny_contato_id IS NOT NULL
           AND contact_id IS NOT NULL
           AND (match_manual = true OR matched_by IN ('cpf_cnpj', 'phone', 'email', 'conversa'))
-        GROUP BY tiny_contato_id
+        GROUP BY integration_id, tiny_contato_id
         HAVING COUNT(DISTINCT contact_id) = 1
       )
       UPDATE tiny_documents d
       SET contact_id = s.contact_id, matched_by = 'tiny_contato', updated_at = now()
       FROM strong s
       WHERE d.organization_id = ${organizationId}
+        AND d.integration_id = s.integration_id
         AND d.tiny_contato_id = s.tiny_contato_id
         AND d.match_manual = false
         AND (d.contact_id IS NULL OR d.matched_by IN ('name', 'name_partial', 'nome_vendedor'))`;
@@ -778,7 +937,15 @@ export class TinyService {
       WHERE d.organization_id = ${organizationId}
         AND d.numero = u.num
         AND d.match_manual = false
-        AND (d.contact_id IS NULL OR d.matched_by IN ('name', 'name_partial', 'nome_vendedor'))`;
+        AND (d.contact_id IS NULL OR d.matched_by IN ('name', 'name_partial', 'nome_vendedor'))
+        -- Com várias empresas, o mesmo número pode existir em duas contas do
+        -- Tiny: aí o número citado na conversa é ambíguo e não liga nada.
+        AND NOT EXISTS (
+          SELECT 1 FROM tiny_documents d2
+          WHERE d2.organization_id = d.organization_id
+            AND d2.kind = d.kind
+            AND d2.numero = d.numero
+            AND d2.integration_id <> d.integration_id)`;
   }
 
   /**
@@ -1132,10 +1299,23 @@ export class TinyService {
     return { vendedor };
   }
 
-  private pedidoWhere(organizationId: string, range?: DateRange, vendedor?: string, match?: ChannelMatch | null) {
+  /** Filtro "Empresa": documentos só das contas do Tiny selecionadas (vazio = todas). */
+  private empresaClause(empresas?: string[]) {
+    const ids = (empresas ?? []).map((x) => x.trim()).filter(Boolean);
+    return ids.length ? { integrationId: { in: ids } } : {};
+  }
+
+  private pedidoWhere(
+    organizationId: string,
+    range?: DateRange,
+    vendedor?: string,
+    match?: ChannelMatch | null,
+    empresas?: string[],
+  ) {
     const chan = this.channelDocConds(match);
     return {
       organizationId,
+      ...this.empresaClause(empresas),
       kind: 'PEDIDO',
       situacao: { notIn: PEDIDO_STATUS_EXCLUIDOS },
       isMarketplace: false,
@@ -1146,9 +1326,16 @@ export class TinyService {
     };
   }
 
-  private orcamentoWhere(organizationId: string, range?: DateRange, vendedor?: string, match?: ChannelMatch | null) {
+  private orcamentoWhere(
+    organizationId: string,
+    range?: DateRange,
+    vendedor?: string,
+    match?: ChannelMatch | null,
+    empresas?: string[],
+  ) {
     return {
       organizationId,
+      ...this.empresaClause(empresas),
       kind: 'ORCAMENTO',
       // Excluído no Tiny (situacao NULL é o normal do orçamento → mantém).
       AND: [
@@ -1255,6 +1442,30 @@ export class TinyService {
    */
   async reconcileDeletedPedidos(
     organizationId: string,
+    integrationId?: string,
+  ): Promise<{ live: number; scanned: number; removed: number }> {
+    const integs = await this.prisma.tinyIntegration.findMany({
+      where: { organizationId, status: 'active', ...(integrationId ? { id: integrationId } : {}) },
+      select: { id: true },
+    });
+    const total = { live: 0, scanned: 0, removed: 0 };
+    for (const i of integs) {
+      const r = await this.reconcileAccount(organizationId, i.id);
+      total.live += r.live;
+      total.scanned += r.scanned;
+      total.removed += r.removed;
+    }
+    return total;
+  }
+
+  /**
+   * Reconciliação de UMA conta do Tiny. Os candidatos são SÓ os documentos
+   * dessa conta — os da outra empresa nunca aparecem na listagem desta e
+   * seriam marcados como excluídos por engano.
+   */
+  private async reconcileAccount(
+    organizationId: string,
+    integrationId: string,
   ): Promise<{ live: number; scanned: number; removed: number }> {
     // 1) ids vivos no Tiny.
     const liveIds = new Set<string>();
@@ -1262,7 +1473,7 @@ export class TinyService {
     const limit = 100;
     let total = Infinity;
     while (offset < total) {
-      const page = await this.http.listarPedidos(organizationId, { offset, limit });
+      const page = await this.http.listarPedidos(integrationId, { offset, limit });
       const itens = page.itens ?? [];
       total = page.paginacao?.total ?? itens.length;
       for (const p of itens) if (p?.id != null) liveIds.add(String(p.id));
@@ -1277,7 +1488,7 @@ export class TinyService {
 
     // 2) candidatos no banco (ainda não marcados como removidos).
     const candidatos = await this.prisma.tinyDocument.findMany({
-      where: { organizationId, kind: 'PEDIDO', situacao: { not: 'Removido' } },
+      where: { organizationId, integrationId, kind: 'PEDIDO', situacao: { not: 'Removido' } },
       select: { id: true, tinyId: true },
     });
     const suspeitos = candidatos.filter((c) => !liveIds.has(c.tinyId));
@@ -1286,7 +1497,7 @@ export class TinyService {
     const paraRemover: string[] = [];
     for (const c of suspeitos) {
       try {
-        await this.http.getPedido(organizationId, c.tinyId);
+        await this.http.getPedido(integrationId, c.tinyId);
         // Existe (paginação incompleta / criado durante a varredura) — mantém.
       } catch (err: any) {
         if (err?.statusCode === 404) paraRemover.push(c.id);
@@ -1296,7 +1507,7 @@ export class TinyService {
 
     // 4) Orçamentos excluídos no Tiny (mesma ideia, janela de 120 dias — a
     //    listagem de orçamentos só filtra por data).
-    const orcRemover = await this.findDeletedOrcamentos(organizationId);
+    const orcRemover = await this.findDeletedOrcamentos(organizationId, integrationId);
 
     if (paraRemover.length || orcRemover.length) {
       await this.prisma.tinyDocument.updateMany({
@@ -1315,14 +1526,14 @@ export class TinyService {
   }
 
   /** Orçamentos dos últimos 120 dias que sumiram do Tiny (confirmado por 404). */
-  private async findDeletedOrcamentos(organizationId: string): Promise<string[]> {
+  private async findDeletedOrcamentos(organizationId: string, integrationId: string): Promise<string[]> {
     const from = new Date(Date.now() - 120 * 24 * 3600 * 1000);
     const live = new Set<string>();
     let offset = 0;
     const limit = 100;
     let total = Infinity;
     while (offset < total) {
-      const page = await this.http.listarOrcamentos(organizationId, {
+      const page = await this.http.listarOrcamentos(integrationId, {
         offset,
         limit,
         dataInicio: this.ymd(from),
@@ -1340,6 +1551,7 @@ export class TinyService {
     const candidatos = await this.prisma.tinyDocument.findMany({
       where: {
         organizationId,
+        integrationId,
         kind: 'ORCAMENTO',
         data: { gte: new Date(from.getTime() + 2 * 24 * 3600 * 1000) },
         OR: [{ situacao: null }, { situacao: { not: 'Removido' } }],
@@ -1350,7 +1562,7 @@ export class TinyService {
     for (const c of candidatos) {
       if (live.has(c.tinyId)) continue;
       try {
-        await this.http.getOrcamento(organizationId, c.tinyId);
+        await this.http.getOrcamento(integrationId, c.tinyId);
       } catch (err: any) {
         if (err?.statusCode === 404) out.push(c.id);
       }
@@ -1378,6 +1590,7 @@ export class TinyService {
         data: true,
         contactId: true,
         tinyContatoId: true,
+        integrationId: true,
         _count: { select: { receipts: true } },
       },
     });
@@ -1400,7 +1613,9 @@ export class TinyService {
                   },
                   OR: [
                     ...(d.contactId ? [{ contactId: d.contactId }] : []),
-                    ...(d.tinyContatoId ? [{ tinyContatoId: d.tinyContatoId }] : []),
+                    ...(d.tinyContatoId
+                      ? [{ tinyContatoId: d.tinyContatoId, integrationId: d.integrationId }]
+                      : []),
                   ],
                   AND: [{ OR: [{ situacao: null }, { situacao: { not: 'Removido' } }] }],
                 },
@@ -1557,11 +1772,18 @@ export class TinyService {
    * de venda efetiva. @example { pedidos:{count,total}, orcamentos:{...},
    * porVendedor:[{ vendedor, pedidosCount, pedidosTotal, propostasCount, propostasTotal }] }
    */
-  async summary(organizationId: string, from?: string, to?: string, vendedor?: string, channels?: string[]) {
+  async summary(
+    organizationId: string,
+    from?: string,
+    to?: string,
+    vendedor?: string,
+    channels?: string[],
+    empresas?: string[],
+  ) {
     const range = this.buildRange(from, to);
     const match = await this.resolveChannelMatch(organizationId, range, channels);
-    const pw = this.pedidoWhere(organizationId, range, vendedor, match);
-    const ow = this.orcamentoWhere(organizationId, range, vendedor, match);
+    const pw = this.pedidoWhere(organizationId, range, vendedor, match, empresas);
+    const ow = this.orcamentoWhere(organizationId, range, vendedor, match, empresas);
 
     // Leads do período = PESSOAS únicas (countUniqueLeads), não cards — base
     // das taxas de conversão do funil. Não filtra por vendedor.
@@ -1621,12 +1843,12 @@ export class TinyService {
       const prevMatch = await this.resolveChannelMatch(organizationId, prevRange, channels);
       const [pedPrev, orcPrev, leadsPrev] = await Promise.all([
         this.prisma.tinyDocument.aggregate({
-          where: this.pedidoWhere(organizationId, prevRange, vendedor, prevMatch),
+          where: this.pedidoWhere(organizationId, prevRange, vendedor, prevMatch, empresas),
           _count: { _all: true },
           _sum: { valor: true },
         }),
         this.prisma.tinyDocument.aggregate({
-          where: this.orcamentoWhere(organizationId, prevRange, vendedor, prevMatch),
+          where: this.orcamentoWhere(organizationId, prevRange, vendedor, prevMatch, empresas),
           _count: { _all: true },
           _sum: { valor: true },
         }),
@@ -2427,11 +2649,16 @@ export class TinyService {
    * por isso resolvemos o nome por este mapa. Consulta barata (poucos
    * vendedores) via JSON no Postgres.
    */
-  private async buildVendedorMap(organizationId: string): Promise<Map<string, string>> {
+  private async buildVendedorMap(
+    organizationId: string,
+    integrationId: string,
+  ): Promise<Map<string, string>> {
+    // O id do vendedor é da CONTA do Tiny (outra empresa tem outros ids).
     const rows = await this.prisma.$queryRaw<Array<{ id: string | null; nome: string | null }>>`
       SELECT DISTINCT raw->'vendedor'->>'id' AS id, raw->'vendedor'->>'nome' AS nome
       FROM tiny_documents
       WHERE organization_id = ${organizationId}
+        AND integration_id = ${integrationId}
         AND kind = 'PEDIDO'
         AND raw->'vendedor'->>'id' IS NOT NULL
         AND raw->'vendedor'->>'nome' IS NOT NULL
@@ -2439,6 +2666,19 @@ export class TinyService {
     const map = new Map<string, string>();
     for (const r of rows) if (r.id && r.nome) map.set(String(r.id), r.nome);
     return map;
+  }
+
+  /** Mapa id->nome de vendedor por conta, carregado sob demanda numa rodada. */
+  private vendorMapLoader(organizationId: string) {
+    const cache = new Map<string, Map<string, string>>();
+    return async (integrationId: string) => {
+      let m = cache.get(integrationId);
+      if (!m) {
+        m = await this.buildVendedorMap(organizationId, integrationId);
+        cache.set(integrationId, m);
+      }
+      return m;
+    };
   }
 
   /**
@@ -2450,19 +2690,21 @@ export class TinyService {
   async backfillVendedoresOrcamento(
     organizationId: string,
   ): Promise<{ scanned: number; updated: number }> {
-    const vendMap = await this.buildVendedorMap(organizationId);
+    const vendMapOf = this.vendorMapLoader(organizationId);
     const pend = await this.prisma.tinyDocument.findMany({
       where: {
         organizationId,
         kind: 'ORCAMENTO',
+        integration: { status: 'active' },
         OR: [{ vendedor: null }, { vendedor: '—' }],
       },
-      select: { id: true, tinyId: true },
+      select: { id: true, tinyId: true, integrationId: true },
     });
     let updated = 0;
     for (const d of pend) {
       try {
-        const det = await this.http.getOrcamento(organizationId, d.tinyId);
+        const det = await this.http.getOrcamento(d.integrationId, d.tinyId);
+        const vendMap = await vendMapOf(d.integrationId);
         const vid = det?.vendedor?.id != null ? String(det.vendedor.id) : null;
         const nome = det?.vendedor?.nome ?? (vid ? vendMap.get(vid) : undefined) ?? null;
         if (nome) {
@@ -2503,9 +2745,13 @@ export class TinyService {
     organizationId: string,
     opts: { limit: number; from?: Date; to?: Date },
   ): Promise<{ checked: number; failed: number }> {
-    const rows = await this.prisma.$queryRaw<{ id: string; tinyId: string; valor: any }[]>`
-      SELECT id, tiny_id AS "tinyId", valor FROM tiny_documents
-      WHERE organization_id = ${organizationId}
+    const rows = await this.prisma.$queryRaw<
+      { id: string; tinyId: string; integrationId: string; valor: any }[]
+    >`
+      SELECT d.id, d.tiny_id AS "tinyId", d.integration_id AS "integrationId", d.valor
+      FROM tiny_documents d
+      JOIN tiny_integrations ti ON ti.id = d.integration_id AND ti.status = 'active'
+      WHERE d.organization_id = ${organizationId}
         AND kind = 'PEDIDO' AND is_marketplace = false
         AND natureza ILIKE '%venda%'
         AND COALESCE(situacao, '') <> ALL(${PEDIDO_STATUS_EXCLUIDOS}::text[])
@@ -2518,7 +2764,7 @@ export class TinyService {
     let failed = 0;
     for (const r of rows) {
       try {
-        const det = await this.http.getPedido(organizationId, r.tinyId);
+        const det = await this.http.getPedido(r.integrationId, r.tinyId);
         const frete = this.parseDecimal(det?.valorFrete) ?? 0;
         const outras = this.parseDecimal(det?.valorOutrasDespesas) ?? 0;
         const totalProdutos = this.parseDecimal(det?.valorTotalProdutos);
@@ -2559,20 +2805,21 @@ export class TinyService {
           natureza: null,
           isMarketplace: false,
           situacao: { notIn: PEDIDO_STATUS_EXCLUIDOS },
+          integration: { status: 'active' },
         },
-        select: { id: true, tinyId: true, vendedor: true },
+        select: { id: true, tinyId: true, vendedor: true, integrationId: true },
         take: half,
       }),
       this.prisma.tinyDocument.findMany({
-        where: { organizationId, kind: 'ORCAMENTO', vendedor: null },
-        select: { id: true, tinyId: true },
+        where: { organizationId, kind: 'ORCAMENTO', vendedor: null, integration: { status: 'active' } },
+        select: { id: true, tinyId: true, integrationId: true },
         take: half,
       }),
     ]);
 
     for (const d of pedidos) {
       try {
-        const det = await this.http.getPedido(organizationId, d.tinyId);
+        const det = await this.http.getPedido(d.integrationId, d.tinyId);
         await this.prisma.tinyDocument.update({
           where: { id: d.id },
           data: {
@@ -2592,14 +2839,12 @@ export class TinyService {
         this.logger.warn(`enrich pedido ${d.tinyId} falhou: ${err?.message ?? err}`);
       }
     }
-    // Mapa id->nome (o detalhe do orçamento só traz vendedor.id).
-    const vendMap =
-      orcamentos.length > 0
-        ? await this.buildVendedorMap(organizationId)
-        : new Map<string, string>();
+    // Mapa id->nome (o detalhe do orçamento só traz vendedor.id), por conta.
+    const vendMapOf = this.vendorMapLoader(organizationId);
     for (const d of orcamentos) {
       try {
-        const det = await this.http.getOrcamento(organizationId, d.tinyId);
+        const det = await this.http.getOrcamento(d.integrationId, d.tinyId);
+        const vendMap = await vendMapOf(d.integrationId);
         const vid = det?.vendedor?.id != null ? String(det.vendedor.id) : null;
         // '—' sinaliza "resolvido sem vendedor" e evita retentar pra sempre.
         const nome = det?.vendedor?.nome ?? (vid ? vendMap.get(vid) : undefined) ?? '—';
@@ -2645,13 +2890,14 @@ export class TinyService {
     vendedor?: string,
     comprovanteStatus?: string,
     channels?: string[],
+    empresas?: string[],
   ) {
     const range = this.buildRange(from, to);
     const match = await this.resolveChannelMatch(organizationId, range, channels);
     const baseWhere =
       kind === 'PEDIDO'
-        ? this.pedidoWhere(organizationId, range, vendedor, match)
-        : this.orcamentoWhere(organizationId, range, vendedor, match);
+        ? this.pedidoWhere(organizationId, range, vendedor, match, empresas)
+        : this.orcamentoWhere(organizationId, range, vendedor, match, empresas);
     const take = Math.min(Math.max(limit, 1), 100);
     const skip = (Math.max(page, 1) - 1) * take;
     const orderBy = [
@@ -2724,7 +2970,7 @@ export class TinyService {
       where: pageIds ? { ...where, id: { in: pageIds } } : where,
       orderBy,
       ...(pageIds ? {} : { skip, take }),
-      include: contactSelect,
+      include: { ...contactSelect, integration: { select: { id: true, label: true, accountName: true } } },
     });
 
     // Resolve a conversa mais recente de cada lead (contato) desta página, num
@@ -2805,6 +3051,9 @@ export class TinyService {
         id: d.id,
         kind: d.kind,
         tinyId: d.tinyId,
+        // Empresa (conta do Tiny) de onde veio o documento.
+        integrationId: d.integrationId,
+        empresa: d.integration?.label || d.integration?.accountName || 'Tiny',
         numero: d.numero,
         situacao: d.situacao,
         data: d.data,
@@ -3015,14 +3264,14 @@ export class TinyService {
   async getItems(organizationId: string, docId: string) {
     const doc = await this.prisma.tinyDocument.findFirst({
       where: { id: docId, organizationId },
-      select: { kind: true, tinyId: true },
+      select: { kind: true, tinyId: true, integrationId: true },
     });
     if (!doc) throw new BadRequestException('Documento não encontrado');
 
     const detail =
       doc.kind === 'PEDIDO'
-        ? await this.http.getPedido(organizationId, doc.tinyId)
-        : await this.http.getOrcamento(organizationId, doc.tinyId);
+        ? await this.http.getPedido(doc.integrationId, doc.tinyId)
+        : await this.http.getOrcamento(doc.integrationId, doc.tinyId);
 
     const itens: any[] = Array.isArray(detail?.itens) ? detail.itens : [];
 

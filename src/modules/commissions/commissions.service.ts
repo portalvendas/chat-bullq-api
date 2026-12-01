@@ -43,7 +43,7 @@ interface SalesRow {
   /** Produtos líquidos (produtos − desconto). */
   produtos: number;
   frete: number;
-  /** Base da comissão = produtos líquidos − frete (por pedido, mínimo 0). */
+  /** Base da comissão = valor vendido (total do pedido) − frete (por pedido, mínimo 0). */
   base: number;
   pendentes: number;
 }
@@ -51,7 +51,8 @@ interface SalesRow {
 /**
  * Comissões por vendedor (acesso SÓ do dono — o controller exige OWNER).
  * Vendas = pedidos de VENDA DIRETA do Tiny no mês (sem marketplace, natureza
- * "Venda", não cancelados), pelo vendedor do pedido, SÓ PRODUTOS (sem frete).
+ * "Venda", não cancelados), pelo vendedor do pedido. Base = valor vendido
+ * (total do pedido, como no Tiny) − frete.
  */
 @Injectable()
 export class CommissionsService {
@@ -217,15 +218,15 @@ export class CommissionsService {
 
     const resumo: Cell[][] = [
       [H(`Comissões — ${month}`)],
-      [S('Base da comissão'), S('Produtos (valor líquido, após desconto) − Frete, dos pedidos de venda direta do Tiny')],
+      [S('Base da comissão'), S('Valor vendido (total do pedido) − Frete, dos pedidos de venda direta do Tiny')],
       [S('Gerado em'), S(new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }))],
       [],
-      ['Vendedor', 'Pedidos', 'Total dos pedidos (R$)', 'Produtos líquidos (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Meta (R$)', 'Atingimento',
+      ['Vendedor', 'Pedidos', 'Valor vendido (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Meta (R$)', 'Atingimento',
        'Fixo (R$)', '% após meta', 'Base do %', 'Variável (R$)', 'Comissão total (R$)', 'Pedidos a apurar no Tiny'].map(H),
     ];
     for (const r of rep.rows) {
       resumo.push([
-        S(r.vendedor), N(r.pedidos), N(r.bruto), N(r.produtos), N(r.frete), N(r.vendas),
+        S(r.vendedor), N(r.pedidos), N(r.bruto), N(r.frete), N(r.vendas),
         r.calc ? N(r.calc.meta) : S(r.temRegra ? 'regra inativa' : 'sem regra'),
         S(r.calc ? pct(r.calc.atingimento) : ''),
         r.calc ? N(r.calc.fixo) : S(''),
@@ -237,7 +238,7 @@ export class CommissionsService {
       ]);
     }
     resumo.push([
-      H('Total'), N(rep.totais.pedidos), N(rep.totais.bruto), N(rep.totais.produtos), N(rep.totais.frete), N(rep.totais.vendas),
+      H('Total'), N(rep.totais.pedidos), N(rep.totais.bruto), N(rep.totais.frete), N(rep.totais.vendas),
       S(''), S(''), S(''), S(''), S(''), S(''), N(rep.totais.comissao), N(rep.totais.fretePendente),
     ]);
 
@@ -249,16 +250,16 @@ export class CommissionsService {
       WHERE ${this.salesWhere(org, from, to)}
       ORDER BY 1, data, numero`;
     const pedidos: Cell[][] = [
-      ['Vendedor', 'Número', 'Data', 'Situação', 'Cliente', 'Total do pedido (R$)', 'Produtos líquidos (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Apurado no Tiny'].map(H),
+      ['Vendedor', 'Número', 'Data', 'Situação', 'Cliente', 'Valor vendido (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Apurado no Tiny'].map(H),
     ];
     for (const d of docs) {
-      const prod = Number(d.produtos ?? 0);
+      const valor = Number(d.valor ?? 0);
       const frete = Number(d.frete ?? 0);
       pedidos.push([
         S(d.vendedor), S(d.numero ?? ''),
         S(d.data ? new Date(d.data).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : ''),
         S(d.situacao ?? ''), S(d.cliente ?? ''),
-        N(r2(d.valor ?? 0)), N(r2(prod)), N(r2(frete)), N(r2(Math.max(prod - frete, 0))), S(d.apurado ? 'sim' : 'não'),
+        N(r2(valor)), N(r2(frete)), N(r2(Math.max(valor - frete, 0))), S(d.apurado ? 'sim' : 'não'),
       ]);
     }
     return buildXlsx([
@@ -287,9 +288,12 @@ export class CommissionsService {
   }
 
   /**
-   * Vendas do mês por vendedor. Base da comissão = PRODUTOS LÍQUIDOS − FRETE,
-   * por pedido (mínimo 0). Pedido ainda não apurado no Tiny (ou cujo valor
-   * mudou desde a leitura) entra pelo valor do pedido e conta em "pendentes".
+   * Vendas do mês por vendedor. Base da comissão = VALOR VENDIDO (total do
+   * pedido) − FRETE, por pedido (mínimo 0). Antes era "produtos líquidos −
+   * frete", mas os produtos líquidos JÁ vêm sem o frete — o frete era
+   * descontado duas vezes. Pedido ainda não apurado no Tiny (frete
+   * desconhecido) entra pelo valor cheio e conta em "pendentes".
+   * Ex.: pedido de R$ 1.150 com R$ 70 de frete → base R$ 1.080.
    */
   private async salesByVendor(org: string, from: Date, to: Date): Promise<SalesRow[]> {
     const rows = await this.prisma.$queryRaw<any[]>`
@@ -298,7 +302,7 @@ export class CommissionsService {
              COALESCE(sum(valor), 0)::float8 AS bruto,
              COALESCE(sum(${PRODUTOS}), 0)::float8 AS produtos,
              COALESCE(sum(${FRETE}), 0)::float8 AS frete,
-             COALESCE(sum(GREATEST(${PRODUTOS} - ${FRETE}, 0)), 0)::float8 AS base,
+             COALESCE(sum(GREATEST(valor - ${FRETE}, 0)), 0)::float8 AS base,
              count(*) FILTER (WHERE NOT ${APURADO})::int AS pendentes
       FROM tiny_documents
       WHERE ${this.salesWhere(org, from, to)}

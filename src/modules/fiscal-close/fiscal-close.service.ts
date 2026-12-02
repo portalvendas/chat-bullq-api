@@ -1,6 +1,8 @@
 import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import { TinyService } from '../tiny-erp/tiny.service';
+import { faturamento, somaQuantidades, type Faturamento } from './invoicing-status.util';
 import { isZip, readZipEntries, ZipReadError } from './zip-reader.util';
 import { nameMatches, NfeParseError, parseNfeDetail, parseNfeXml, type NfeDetail, type OrderRef, type ParsedNfe } from './nfe-parser.util';
 
@@ -53,7 +55,87 @@ const fmtDia = (d: Date | null | undefined) =>
 export class FiscalCloseService {
   private readonly logger = new Logger(FiscalCloseService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  /** Orgs com leitura de itens do Tiny em andamento (evita rodadas paralelas). */
+  private readonly itemsSyncRunning = new Set<string>();
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly tiny: TinyService,
+  ) {}
+
+  // ── Itens do pedido (faturamento parcial) ────────────────────────────
+
+  /**
+   * Dispara, sem bloquear a resposta, a leitura dos itens dos pedidos que têm
+   * nota vinculada (para saber se a fábrica já faturou tudo). Uma rodada por
+   * org de cada vez; o que faltar fica para a próxima chamada.
+   */
+  private kickItemsSync(org: string) {
+    if (this.itemsSyncRunning.has(org)) return;
+    this.itemsSyncRunning.add(org);
+    this.syncOrderItems(org)
+      .catch((e) => this.logger.warn(`fechamento: leitura de itens falhou org=${org}: ${e?.message ?? e}`))
+      .finally(() => this.itemsSyncRunning.delete(org));
+  }
+
+  /**
+   * Lê do Tiny os itens dos pedidos com nota vinculada ainda sem snapshot (ou
+   * cujo valor mudou desde a leitura). Falha numa leitura → espera 6h para
+   * tentar o mesmo pedido de novo. @returns quantos pedidos foram lidos.
+   */
+  async syncOrderItems(org: string, limit = 40): Promise<number> {
+    const pend = await this.prisma.$queryRaw<Array<{ id: string; valor: Prisma.Decimal | null }>>`
+      SELECT d.id, d.valor
+      FROM tiny_documents d
+      LEFT JOIN fiscal_order_reviews r ON r.tiny_document_id = d.id
+      WHERE d.organization_id = ${org} AND d.kind = 'PEDIDO'
+        AND EXISTS (SELECT 1 FROM fiscal_invoices f
+                    WHERE f.tiny_document_id = d.id AND f.status IN ('vinculada', 'divergente'))
+        AND (r.id IS NULL OR r.itens_checked_at IS NULL OR r.itens_valor_ref IS DISTINCT FROM d.valor)
+        AND (r.itens_erro_em IS NULL OR r.itens_erro_em < now() - interval '6 hours')
+      LIMIT ${limit}`;
+    let ok = 0;
+    for (const d of pend) {
+      if (await this.ensureOrderItems(org, d.id, d.valor)) ok++;
+    }
+    if (pend.length) this.logger.log(`fechamento: itens lidos do Tiny org=${org} ${ok}/${pend.length}`);
+    return ok;
+  }
+
+  /** Lê (e guarda) os itens de UM pedido no Tiny. true = leu; false = falhou. */
+  private async ensureOrderItems(org: string, tinyDocumentId: string, valor: Prisma.Decimal | number | null): Promise<boolean> {
+    try {
+      const res = await this.tiny.getItems(org, tinyDocumentId);
+      const itens = (res?.items ?? []).map((it: any) => ({
+        descricao: it.descricao ?? null,
+        sku: it.sku ?? null,
+        quantidade: Number(it.quantidade) || 0,
+      }));
+      const data = {
+        itensPedido: itens as unknown as Prisma.InputJsonValue,
+        itensQtd: itens.reduce((s: number, it: { quantidade: number }) => s + it.quantidade, 0),
+        itensValorRef: valor == null ? null : num(valor),
+        itensCheckedAt: new Date(),
+        itensErroEm: null,
+      };
+      await this.prisma.fiscalOrderReview.upsert({
+        where: { tinyDocumentId },
+        create: { organizationId: org, tinyDocumentId, ...data },
+        update: data,
+      });
+      return true;
+    } catch (e: any) {
+      this.logger.warn(`fechamento: itens do pedido ${tinyDocumentId} não lidos (org ${org}): ${e?.message ?? e}`);
+      await this.prisma.fiscalOrderReview
+        .upsert({
+          where: { tinyDocumentId },
+          create: { organizationId: org, tinyDocumentId, itensErroEm: new Date() },
+          update: { itensErroEm: new Date() },
+        })
+        .catch(() => undefined);
+      return false;
+    }
+  }
 
   // ── Upload ─────────────────────────────────────────────────────────────
 
@@ -123,6 +205,7 @@ export class FiscalCloseService {
     this.logger.log(
       `fechamento org=${org} arquivo=${name} notas=${rep.notas} novas=${rep.novas} vinculadas=${rep.vinculadas} divergentes=${rep.divergentes} sem_vinculo=${rep.semVinculo} erros=${rep.erros.length}`,
     );
+    this.kickItemsSync(org);
     return rep;
   }
 
@@ -301,6 +384,7 @@ export class FiscalCloseService {
    */
   async overview(org: string, month?: string, opts?: { pendencias?: 'mes' | 'todas' }) {
     const relinked = await this.relinkPending(org).catch(() => 0);
+    this.kickItemsSync(org);
     const cfg = await this.getConfig(org);
     const { from, to } = monthRange(month);
     const now = Date.now();
@@ -316,22 +400,34 @@ export class FiscalCloseService {
         ...DOC_SELECT,
         vendedor: true,
         integration: { select: { label: true } },
-        fiscalReview: { select: { noInvoiceNeeded: true, nota: true } },
+        fiscalReview: { select: { noInvoiceNeeded: true, nota: true, invoicingComplete: true, itensQtd: true } },
         fiscalInvoices: {
           where: { status: { in: ['vinculada', 'divergente'] } },
-          select: { id: true, numero: true, emissao: true, valorTotal: true, status: true },
+          select: { id: true, numero: true, emissao: true, valorTotal: true, status: true, itens: true },
           orderBy: { emissao: 'asc' },
         },
       },
     });
-    type PedStatus = 'com_nota' | 'conferir' | 'aguardando' | 'sem_nota' | 'dispensado';
+    type PedStatus = 'com_nota' | 'parcial' | 'conferir' | 'aguardando' | 'sem_nota' | 'dispensado';
     const pedidos = docs.map((d) => {
       const venda = num(d.valor);
       const custo = d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0);
       const dias = d.data ? Math.floor((now - d.data.getTime()) / DAY) : null;
       let status: PedStatus;
+      // Faturamento parcial: itens do pedido (Tiny) × soma das quantidades das notas.
+      const fat: Faturamento | null = d.fiscalInvoices.length
+        ? faturamento({
+            itensPedido: d.fiscalReview?.itensQtd != null ? num(d.fiscalReview.itensQtd) : null,
+            itensNotas: d.fiscalInvoices.reduce((s, n) => s + somaQuantidades(n.itens), 0),
+            manual: d.fiscalReview?.invoicingComplete ?? null,
+          })
+        : null;
       if (d.fiscalInvoices.length) {
-        status = d.fiscalInvoices.some((n) => n.status === 'divergente') ? 'conferir' : 'com_nota';
+        status = d.fiscalInvoices.some((n) => n.status === 'divergente')
+          ? 'conferir'
+          : fat?.status === 'parcial'
+            ? 'parcial'
+            : 'com_nota';
       } else if (d.fiscalReview?.noInvoiceNeeded) status = 'dispensado';
       else status = dias != null && dias >= cfg.staleDays ? 'sem_nota' : 'aguardando';
       const temNota = d.fiscalInvoices.length > 0;
@@ -356,8 +452,15 @@ export class FiscalCloseService {
           outroMes: !!n.emissao && monthKey(n.emissao) !== monthKey(d.data ?? n.emissao),
         })),
         status,
+        faturamento: fat,
+        /** Parcial: margem só com as notas que chegaram — fica fora da margem do mês. */
+        margemProvisoria: fat?.status === 'parcial',
         observacao:
-          status === 'sem_nota'
+          fat?.status === 'parcial'
+            ? fat.origem === 'manual'
+              ? 'Aguardando outra nota da fábrica (marcado por você).'
+              : `Faturamento parcial: ${fat.itensNotas.toLocaleString('pt-BR')} de ${fat.itensPedido?.toLocaleString('pt-BR')} itens nas notas.`
+            : status === 'sem_nota'
             ? `Pedido de ${fmtDia(d.data)} há ${dias} dias sem nota fiscal do fornecedor.`
             : status === 'aguardando'
               ? `Dentro do prazo de faturamento (${dias ?? 0} de ${cfg.staleDays} dias).`
@@ -367,7 +470,11 @@ export class FiscalCloseService {
     });
 
     const sumBy = (xs: typeof pedidos, f: (p: (typeof pedidos)[number]) => number) => r2(xs.reduce((s, p) => s + f(p), 0));
-    const comNota = pedidos.filter((p) => p.status === 'com_nota' || p.status === 'conferir');
+    // Margem do mês = só pedidos com faturamento COMPLETO (parcial fica de fora até completar).
+    const parciais = pedidos.filter((p) => p.faturamento?.status === 'parcial');
+    const comNota = pedidos.filter(
+      (p) => (p.status === 'com_nota' || p.status === 'conferir') && p.faturamento?.status !== 'parcial',
+    );
     const aguardando = pedidos.filter((p) => p.status === 'aguardando');
     const semNotaMes = pedidos.filter((p) => p.status === 'sem_nota');
     const dispensados = pedidos.filter((p) => p.status === 'dispensado');
@@ -379,7 +486,7 @@ export class FiscalCloseService {
     const fechamento = {
       prazo,
       prazoPassou: now > prazo.getTime(),
-      pronto: now > prazo.getTime() && aguardando.length === 0 && semNotaMes.length === 0,
+      pronto: now > prazo.getTime() && aguardando.length === 0 && semNotaMes.length === 0 && parciais.length === 0,
     };
 
     // 2) Notas a validar (sem vínculo / conferir): emitidas em M, ou todas.
@@ -443,6 +550,8 @@ export class FiscalCloseService {
         coberturaPct: base > 0 ? Math.round((comNota.length / base) * 1000) / 10 : null,
         aguardando: aguardando.length,
         valorAguardando: sumBy(aguardando, (p) => p.venda),
+        parciais: parciais.length,
+        valorParciais: sumBy(parciais, (p) => p.venda),
         semNotaMes: semNotaMes.length,
         valorSemNotaMes: sumBy(semNotaMes, (p) => p.venda),
         dispensados: dispensados.length,
@@ -535,6 +644,7 @@ export class FiscalCloseService {
         validatedAt: new Date(),
       },
     });
+    this.kickItemsSync(org);
     return { ok: true };
   }
 
@@ -586,7 +696,7 @@ export class FiscalCloseService {
     org: string,
     userId: string,
     tinyDocumentId: string,
-    body: { noInvoiceNeeded?: boolean; nota?: string | null },
+    body: { noInvoiceNeeded?: boolean; nota?: string | null; invoicingComplete?: boolean | null },
   ) {
     const doc = await this.prisma.tinyDocument.findFirst({
       where: { id: tinyDocumentId, organizationId: org, kind: 'PEDIDO' },
@@ -596,6 +706,8 @@ export class FiscalCloseService {
     const data = {
       ...(body.noInvoiceNeeded !== undefined ? { noInvoiceNeeded: !!body.noInvoiceNeeded } : {}),
       ...(body.nota !== undefined ? { nota: body.nota?.trim() || null } : {}),
+      // true = faturamento completo; false = aguardar outra nota; null = automático.
+      ...(body.invoicingComplete !== undefined ? { invoicingComplete: body.invoicingComplete } : {}),
       reviewedById: userId,
       reviewedAt: new Date(),
     };
@@ -657,8 +769,11 @@ export class FiscalCloseService {
             integration: { select: { label: true } },
             fiscalInvoices: {
               where: { status: { in: ['vinculada', 'divergente'] } },
-              select: { id: true, numero: true, emissao: true, valorTotal: true, status: true },
+              select: { id: true, numero: true, emissao: true, valorTotal: true, status: true, itens: true },
               orderBy: { emissao: 'asc' },
+            },
+            fiscalReview: {
+              select: { invoicingComplete: true, itensQtd: true, itensPedido: true, itensCheckedAt: true, itensValorRef: true },
             },
           },
         },
@@ -684,9 +799,20 @@ export class FiscalCloseService {
       margem: number;
       margemPct: number | null;
       nomeConfere: boolean | null;
-      notasDoPedido: Array<{ id: string; numero: string | null; emissao: Date | null; valor: number; atual: boolean }>;
+      notasDoPedido: Array<{ id: string; numero: string | null; emissao: Date | null; valor: number; atual: boolean; itens: number }>;
+      faturamento: Faturamento | null;
+      itensPedido: Array<{ descricao: string | null; sku: string | null; quantidade: number }> | null;
     } | null = null;
     if (doc) {
+      // Itens do pedido ainda não lidos (ou o pedido mudou): lê agora — 1 chamada ao Tiny.
+      let review = doc.fiscalReview;
+      const stale = !review?.itensCheckedAt || num(review.itensValorRef) !== num(doc.valor);
+      if (stale && doc.fiscalInvoices.length && (await this.ensureOrderItems(org, doc.id, doc.valor))) {
+        review = await this.prisma.fiscalOrderReview.findUnique({
+          where: { tinyDocumentId: doc.id },
+          select: { invoicingComplete: true, itensQtd: true, itensPedido: true, itensCheckedAt: true, itensValorRef: true },
+        });
+      }
       const venda = num(doc.valor);
       // Custo do pedido = TODAS as notas vinculadas a ele (pode haver mais de uma).
       const notas = doc.fiscalInvoices.length ? doc.fiscalInvoices : [];
@@ -703,7 +829,16 @@ export class FiscalCloseService {
           emissao: n.emissao,
           valor: r2(num(n.valorTotal)),
           atual: n.id === inv.id,
+          itens: somaQuantidades(n.itens),
         })),
+        faturamento: notas.length
+          ? faturamento({
+              itensPedido: review?.itensQtd != null ? num(review.itensQtd) : null,
+              itensNotas: notas.reduce((s, n) => s + somaQuantidades(n.itens), 0),
+              manual: review?.invoicingComplete ?? null,
+            })
+          : null,
+        itensPedido: Array.isArray(review?.itensPedido) ? (review!.itensPedido as any[]) : null,
       };
     }
 

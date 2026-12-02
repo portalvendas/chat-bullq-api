@@ -99,15 +99,19 @@ export class FiscalCloseController {
   }
 
   @Patch('orders/:tinyDocumentId/review')
-  @ApiOperation({ summary: 'Pedido sem nota: marca "não precisa de NF" e/ou grava observação' })
+  @ApiOperation({ summary: 'Pedido: "não precisa de NF", observação e faturamento (invoicingComplete: true = completo, false = aguardar outra nota, null = automático)' })
   reviewOrder(
     @CurrentOrg('id') org: string,
     @CurrentUser('id') userId: string,
     @Param('tinyDocumentId') tinyDocumentId: string,
     @Body('noInvoiceNeeded') noInvoiceNeeded?: boolean,
     @Body('nota') nota?: string | null,
+    @Body('invoicingComplete') invoicingComplete?: boolean | null,
   ) {
-    return this.service.reviewOrder(org, userId, tinyDocumentId, { noInvoiceNeeded, nota });
+    if (invoicingComplete !== undefined && invoicingComplete !== null && typeof invoicingComplete !== 'boolean') {
+      throw new BadRequestException('invoicingComplete deve ser true, false ou null');
+    }
+    return this.service.reviewOrder(org, userId, tinyDocumentId, { noInvoiceNeeded, nota, invoicingComplete });
   }
 
   @Get('orders/search')

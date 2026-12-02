@@ -2253,11 +2253,11 @@ model TinyDocument {
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
-  organization Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  integration  TinyIntegration @relation(fields: [integrationId], references: [id], onDelete: Restrict)
-  contact      Contact?        @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  capiEvents   MetaCapiEvent[]
-  receipts     TinyReceipt[]
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  integration    TinyIntegration    @relation(fields: [integrationId], references: [id], onDelete: Restrict)
+  contact        Contact?           @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  capiEvents     MetaCapiEvent[]
+  receipts       TinyReceipt[]
   /// Notas fiscais do fornecedor (fábrica) vinculadas a este pedido (Fechamento de faturas).
   fiscalInvoices FiscalInvoice[]
   /// Validação do admin para "pedido sem nota" (ex.: não precisa de NF da fábrica).
@@ -2913,16 +2913,28 @@ model FiscalInvoice {
 
 /// Validação do admin para um pedido SEM nota do fornecedor.
 model FiscalOrderReview {
-  id              String    @id @default(cuid())
-  organizationId  String    @map("organization_id")
-  tinyDocumentId  String    @unique @map("tiny_document_id")
+  id                String    @id @default(cuid())
+  organizationId    String    @map("organization_id")
+  tinyDocumentId    String    @unique @map("tiny_document_id")
   /// Pedido que não depende da fábrica (estoque, outro fornecedor…): sai da lista.
-  noInvoiceNeeded Boolean   @default(false) @map("no_invoice_needed")
-  nota            String?   @db.Text
-  reviewedById    String?   @map("reviewed_by_id")
-  reviewedAt      DateTime? @map("reviewed_at")
-  createdAt       DateTime  @default(now()) @map("created_at")
-  updatedAt       DateTime  @updatedAt @map("updated_at")
+  noInvoiceNeeded   Boolean   @default(false) @map("no_invoice_needed")
+  nota              String?   @db.Text
+  /// Faturamento do pedido decidido à mão: true = completo, false = aguardar
+  /// outra nota, null = automático (itens do pedido × quantidades das notas).
+  invoicingComplete Boolean?  @map("invoicing_complete")
+  /// Itens do pedido no Tiny (snapshot): [{ descricao, sku, quantidade }].
+  itensPedido       Json?     @map("itens_pedido")
+  /// Soma das quantidades dos itens do pedido.
+  itensQtd          Decimal?  @map("itens_qtd") @db.Decimal(14, 4)
+  /// Valor do pedido quando os itens foram lidos (mudou → relê).
+  itensValorRef     Decimal?  @map("itens_valor_ref") @db.Decimal(14, 2)
+  itensCheckedAt    DateTime? @map("itens_checked_at")
+  /// Última falha ao ler os itens no Tiny (espera 6h para tentar de novo).
+  itensErroEm       DateTime? @map("itens_erro_em")
+  reviewedById      String?   @map("reviewed_by_id")
+  reviewedAt        DateTime? @map("reviewed_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
 
   tinyDocument TinyDocument @relation(fields: [tinyDocumentId], references: [id], onDelete: Cascade)
 

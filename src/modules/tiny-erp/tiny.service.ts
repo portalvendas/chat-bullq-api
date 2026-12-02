@@ -53,6 +53,8 @@ const MARKETPLACE_RE =
 /** Throttle em memória da reconciliação de exclusões (por org). Evita varrer
  *  todos os pedidos do Tiny a cada ciclo de 15min — 1x a cada 6h basta. */
 const RECONCILE_THROTTLE_MS = 2 * 3600 * 1000;
+/** Abaixo disto, sumiços são tratados como exclusões reais (cada um confirmado por 404). */
+const MASS_REMOVAL_MIN = 20;
 
 /** Valor sentinela do filtro por vendedor = pedidos/orçamentos sem vendedor. */
 const SEM_VENDEDOR = '__sem__';
@@ -1574,17 +1576,21 @@ export class TinyService {
       if (itens.length < limit) break;
       offset += limit;
     }
-    // Guarda: lista vazia (erro/instabilidade) — aborta sem marcar nada.
-    if (liveIds.size === 0) {
-      this.logger.warn('reconcileDeleted: nenhum pedido vivo retornado — abortando');
-      return { live: 0, scanned: 0, removed: 0 };
-    }
-
     // 2) candidatos no banco (ainda não marcados como removidos).
     const candidatos = await this.prisma.tinyDocument.findMany({
       where: { organizationId, integrationId, kind: 'PEDIDO', situacao: { not: 'Removido' } },
       select: { id: true, tinyId: true },
     });
+    // Guarda: lista vazia. Numa conta grande é instabilidade/conta errada —
+    // aborta. Numa conta pequena (ex.: empresa recém-conectada cujos poucos
+    // pedidos foram TODOS excluídos) é real: segue, pois cada suspeito ainda
+    // é confirmado um a um pelo 404 do getPedido (passo 3).
+    if (liveIds.size === 0 && candidatos.length > MASS_REMOVAL_MIN) {
+      this.logger.warn(
+        `reconcileDeleted conta=${integrationId}: nenhum pedido vivo retornado com ${candidatos.length} no banco — abortando`,
+      );
+      return { live: 0, scanned: candidatos.length, removed: 0 };
+    }
     const suspeitos = candidatos.filter((c) => !liveIds.has(c.tinyId));
     // TRAVA: sumiço em massa = quase certamente a conexão aponta para OUTRA
     // conta do Tiny (ou a listagem veio incompleta), não exclusões reais.
@@ -1628,7 +1634,7 @@ export class TinyService {
 
   /** Mais de 20% (e mais de 20 documentos) "sumidos" de uma vez = suspeito. */
   private massRemoval(missing: number, total: number): boolean {
-    return missing > 20 && missing > total * 0.2;
+    return missing > MASS_REMOVAL_MIN && missing > total * 0.2;
   }
 
   private async flagMassRemoval(integrationId: string, what: string, missing: number, total: number) {

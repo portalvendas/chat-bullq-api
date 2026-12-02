@@ -37,6 +37,7 @@ import { PermissionGroupsModule } from './modules/permission-groups/permission-g
 import { TinyModule } from './modules/tiny-erp/tiny.module';
 import { ProposalRecoveryModule } from './modules/proposal-recovery/proposal-recovery.module';
 import { CommissionsModule } from './modules/commissions/commissions.module';
+import { FiscalCloseModule } from './modules/fiscal-close/fiscal-close.module';
 import { LeadDistributionModule } from './modules/lead-distribution/lead-distribution.module';
 import { CommercialRoutineModule } from './modules/commercial-routine/commercial-routine.module';
 import { ProductivityModule } from './modules/productivity/productivity.module';
@@ -102,6 +103,7 @@ import redisConfig from './config/redis.config';
     TinyModule,
     ProposalRecoveryModule,
     CommissionsModule,
+    FiscalCloseModule,
     LeadDistributionModule,
     CommercialRoutineModule,
     ProductivityModule,

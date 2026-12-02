@@ -1,0 +1,124 @@
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Query,
+  Res,
+  UploadedFile,
+  UseGuards,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import type { Response } from 'express';
+import { ApiBearerAuth, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { OrgRole } from '@prisma/client';
+import { JwtAuthGuard, OrgGuard, RolesGuard } from '../../common/guards';
+import { CurrentOrg, CurrentUser, Roles } from '../../common/decorators';
+import { FiscalCloseService } from './fiscal-close.service';
+
+/** ZIP de XMLs: até 30 MB (um mês de notas cabe com folga). */
+const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
+
+/**
+ * Fechamento de faturas — notas fiscais do fornecedor × pedidos do CRM.
+ * ACESSO EXCLUSIVO DO DONO DA CONTA (custos e margens são confidenciais;
+ * vendedoras com papel ADMIN não acessam — mesmo critério de Comissões).
+ */
+@ApiTags('Fechamento de faturas')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, OrgGuard, RolesGuard)
+@Roles(OrgRole.OWNER)
+@Controller('fiscal-close')
+export class FiscalCloseController {
+  constructor(private readonly service: FiscalCloseService) {}
+
+  @Post('upload')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_UPLOAD_BYTES } }))
+  @ApiConsumes('multipart/form-data')
+  @ApiOperation({ summary: 'Envia um .zip com XMLs de NF-e (ou um .xml) e vincula cada nota ao pedido citado' })
+  upload(
+    @CurrentOrg('id') org: string,
+    @CurrentUser('id') userId: string,
+    @UploadedFile() file?: { buffer: Buffer; originalname?: string },
+  ) {
+    if (!file?.buffer?.length) throw new BadRequestException('Envie o arquivo no campo "file"');
+    return this.service.upload(org, userId, file);
+  }
+
+  @Get('overview')
+  @ApiOperation({ summary: 'Notas a validar, pedidos sem nota, pedidos com nota (margem) e totais do mês (?month=AAAA-MM)' })
+  overview(@CurrentOrg('id') org: string, @Query('month') month?: string) {
+    return this.service.overview(org, month);
+  }
+
+  @Patch('invoices/:id/link')
+  @ApiOperation({ summary: 'Vincula (tinyDocumentId) ou desvincula (null) uma nota a um pedido' })
+  link(
+    @CurrentOrg('id') org: string,
+    @CurrentUser('id') userId: string,
+    @Param('id') id: string,
+    @Body('tinyDocumentId') tinyDocumentId?: string | null,
+    @Body('nota') nota?: string | null,
+  ) {
+    return this.service.linkInvoice(org, userId, id, { tinyDocumentId: tinyDocumentId ?? null, nota });
+  }
+
+  @Patch('invoices/:id/review')
+  @ApiOperation({ summary: 'Confirma divergência, ignora a nota ou reabre (acao = confirmar | ignorar | reabrir)' })
+  reviewInvoice(
+    @CurrentOrg('id') org: string,
+    @CurrentUser('id') userId: string,
+    @Param('id') id: string,
+    @Body('acao') acao: 'confirmar' | 'ignorar' | 'reabrir',
+    @Body('nota') nota?: string | null,
+  ) {
+    return this.service.reviewInvoice(org, userId, id, { acao, nota });
+  }
+
+  @Get('invoices/:id/xml')
+  @ApiOperation({ summary: 'Baixa o XML original da nota' })
+  async xml(@CurrentOrg('id') org: string, @Param('id') id: string, @Res() res: Response) {
+    const { fileName, xml } = await this.service.invoiceXml(org, id);
+    res.set({ 'Content-Type': 'application/xml; charset=utf-8', 'Content-Disposition': `attachment; filename="${fileName}"` });
+    res.end(xml);
+  }
+
+  @Patch('orders/:tinyDocumentId/review')
+  @ApiOperation({ summary: 'Pedido sem nota: marca "não precisa de NF" e/ou grava observação' })
+  reviewOrder(
+    @CurrentOrg('id') org: string,
+    @CurrentUser('id') userId: string,
+    @Param('tinyDocumentId') tinyDocumentId: string,
+    @Body('noInvoiceNeeded') noInvoiceNeeded?: boolean,
+    @Body('nota') nota?: string | null,
+  ) {
+    return this.service.reviewOrder(org, userId, tinyDocumentId, { noInvoiceNeeded, nota });
+  }
+
+  @Get('orders/search')
+  @ApiOperation({ summary: 'Busca pedidos (número ou cliente) para o vínculo manual' })
+  search(@CurrentOrg('id') org: string, @Query('q') q: string) {
+    return this.service.searchOrders(org, q);
+  }
+
+  @Get('config')
+  @ApiOperation({ summary: 'Data de início do controle e dias até "pedido sem nota"' })
+  config(@CurrentOrg('id') org: string) {
+    return this.service.getConfig(org);
+  }
+
+  @Put('config')
+  @ApiOperation({ summary: 'Atualiza data de início (AAAA-MM-DD) e dias sem nota' })
+  updateConfig(
+    @CurrentOrg('id') org: string,
+    @Body('startDate') startDate?: string,
+    @Body('staleDays') staleDays?: number,
+  ) {
+    return this.service.updateConfig(org, { startDate, staleDays });
+  }
+}

@@ -2258,6 +2258,10 @@ model TinyDocument {
   contact      Contact?        @relation(fields: [contactId], references: [id], onDelete: SetNull)
   capiEvents   MetaCapiEvent[]
   receipts     TinyReceipt[]
+  /// Notas fiscais do fornecedor (fábrica) vinculadas a este pedido (Fechamento de faturas).
+  fiscalInvoices FiscalInvoice[]
+  /// Validação do admin para "pedido sem nota" (ex.: não precisa de NF da fábrica).
+  fiscalReview   FiscalOrderReview?
 
   /// O id do Tiny só é único DENTRO de uma conta (duas empresas podem ter o pedido 123).
   @@unique([integrationId, kind, tinyId], name: "uq_tinydoc_integ_kind_tinyid")
@@ -2853,4 +2857,87 @@ model ProposalRecovery {
   @@index([conversationId], name: "idx_prec_conv")
   @@index([contactId], name: "idx_prec_contact")
   @@map("proposal_recoveries")
+}
+
+// ── Fechamento de faturas (notas do fornecedor × pedidos do CRM) ─────────────
+
+/// Nota fiscal de FORNECEDOR (ex.: a fábrica) importada por XML. O vínculo com
+/// o pedido do CRM vem da referência na observação da nota ("HELENA 11914 …").
+model FiscalInvoice {
+  id               String    @id @default(cuid())
+  organizationId   String    @map("organization_id")
+  /// Chave de acesso (44 dígitos) — idempotência do upload.
+  chave            String
+  numero           String?
+  serie            String?
+  emissao          DateTime?
+  emitenteCnpj     String?   @map("emitente_cnpj")
+  emitenteNome     String?   @map("emitente_nome")
+  destinatarioDoc  String?   @map("destinatario_doc")
+  destinatarioNome String?   @map("destinatario_nome")
+  valorTotal       Decimal?  @map("valor_total") @db.Decimal(14, 2)
+  valorProdutos    Decimal?  @map("valor_produtos") @db.Decimal(14, 2)
+  valorFrete       Decimal?  @map("valor_frete") @db.Decimal(14, 2)
+  /// cStat do protocolo (100 = autorizada).
+  statusSefaz      String?   @map("status_sefaz")
+  /// Observação da nota (infCpl).
+  observacao       String?   @db.Text
+  /// Referências de pedido encontradas: [{ numero, nome, transportadora, fonte }].
+  refs             Json      @default("[]")
+  /// Itens: [{ codigo, descricao, quantidade, valor, infAdProd }].
+  itens            Json      @default("[]")
+  /// vinculada | divergente | sem_vinculo | ignorada
+  status           String    @default("sem_vinculo")
+  /// Observação AUTOMÁTICA do que conferir (por que não vinculou, nome diferente…).
+  alerta           String?   @db.Text
+  /// Observação do admin ao validar.
+  nota             String?   @db.Text
+  tinyDocumentId   String?   @map("tiny_document_id")
+  /// auto | manual
+  matchedBy        String?   @map("matched_by")
+  validatedById    String?   @map("validated_by_id")
+  validatedAt      DateTime? @map("validated_at")
+  fileName         String?   @map("file_name")
+  xml              String    @db.Text
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  tinyDocument TinyDocument? @relation(fields: [tinyDocumentId], references: [id], onDelete: SetNull)
+
+  @@unique([organizationId, chave], name: "uq_fiscal_invoice_org_chave")
+  @@index([organizationId, status], name: "idx_fiscal_invoice_org_status")
+  @@index([organizationId, emissao], name: "idx_fiscal_invoice_org_emissao")
+  @@index([tinyDocumentId], name: "idx_fiscal_invoice_doc")
+  @@map("fiscal_invoices")
+}
+
+/// Validação do admin para um pedido SEM nota do fornecedor.
+model FiscalOrderReview {
+  id              String    @id @default(cuid())
+  organizationId  String    @map("organization_id")
+  tinyDocumentId  String    @unique @map("tiny_document_id")
+  /// Pedido que não depende da fábrica (estoque, outro fornecedor…): sai da lista.
+  noInvoiceNeeded Boolean   @default(false) @map("no_invoice_needed")
+  nota            String?   @db.Text
+  reviewedById    String?   @map("reviewed_by_id")
+  reviewedAt      DateTime? @map("reviewed_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  tinyDocument TinyDocument @relation(fields: [tinyDocumentId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId], name: "idx_fiscal_review_org")
+  @@map("fiscal_order_reviews")
+}
+
+/// Parâmetros do fechamento por organização.
+model FiscalCloseConfig {
+  organizationId String   @id @map("organization_id")
+  /// Pedidos a partir desta data entram no controle de "sem nota".
+  startDate      DateTime @map("start_date")
+  /// Dias sem nota até o pedido aparecer como pendente.
+  staleDays      Int      @default(20) @map("stale_days")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  @@map("fiscal_close_configs")
 }

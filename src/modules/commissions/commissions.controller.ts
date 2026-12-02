@@ -57,6 +57,23 @@ export class CommissionsController {
     return this.service.refreshFreight(org, month);
   }
 
+  @Get('report/export/vendedor')
+  @ApiOperation({ summary: 'Relatório de conferência de UM vendedor no mês (.xlsx): pedidos, ticket médio, meta × atingido e comissão' })
+  async exportVendor(
+    @CurrentOrg('id') org: string,
+    @Query('month') month: string,
+    @Query('vendedor') vendedor: string,
+    @Res() res: Response,
+  ) {
+    const { buffer, fileName } = await this.service.exportVendorXlsx(org, month, vendedor);
+    res.set({
+      'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      'Content-Disposition': `attachment; filename="${fileName}"`,
+      'Content-Length': String(buffer.length),
+    });
+    res.end(buffer);
+  }
+
   @Get('report/export')
   @ApiOperation({ summary: 'Apuração do mês em .xlsx' })
   async export(@CurrentOrg('id') org: string, @Query('month') month: string, @Res() res: Response) {

@@ -268,6 +268,127 @@ export class CommissionsService {
     ]);
   }
 
+  /**
+   * Relatório de conferência de UM vendedor (para enviar a ele): resumo com
+   * pedidos, valor vendido, frete, base, ticket médio, meta × atingido e
+   * comissão, mais a lista de pedidos do mês com total.
+   * Usa o MESMO cálculo da apuração (report) — os números batem com a tela.
+   * Ex.: exportVendorXlsx(org, '2026-11', 'GABRIELLA APPEL GURKIEVCZ')
+   */
+  async exportVendorXlsx(org: string, month: string, vendedor: string): Promise<{ buffer: Buffer; fileName: string }> {
+    const nome = String(vendedor ?? '').trim();
+    if (!nome) throw new BadRequestException('Informe o vendedor');
+    const rep = await this.report(org, month);
+    const r = rep.rows.find((x) => x.vendedor === nome);
+    if (!r) throw new NotFoundException(`Vendedor "${nome}" sem vendas ou regra em ${month}`);
+    const { from, to } = this.range(month);
+
+    const docs = await this.prisma.$queryRaw<any[]>`
+      SELECT numero, data, situacao, cliente_nome AS cliente, valor::float8 AS valor,
+             (${FRETE})::float8 AS frete, ${APURADO} AS apurado
+      FROM tiny_documents
+      WHERE ${this.salesWhere(org, from, to)} AND ${VEND_EXPR} = ${nome}
+      ORDER BY data, numero`;
+
+    const c = r.calc;
+    const mesLabel = new Date(from.getTime() + 86400000).toLocaleDateString('pt-BR', {
+      month: 'long',
+      year: 'numeric',
+      timeZone: 'America/Sao_Paulo',
+    });
+    const pct = (n: number | null | undefined) =>
+      n == null ? '—' : `${(n * 100).toLocaleString('pt-BR', { maximumFractionDigits: 1 })}%`;
+    const ticketMedio = r.pedidos > 0 ? r2(r.bruto / r.pedidos) : 0;
+    const ticketBase = r.pedidos > 0 ? r2(r.vendas / r.pedidos) : 0;
+    const regraTxt = r.regra
+      ? `Fixo de R$ ${r.regra.fixedAmount.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}` +
+        ` até a meta; após a meta, ${r.regra.percent}% sobre ${r.regra.percentBase === 'TOTAL' ? 'o total vendido' : 'o que passar da meta'}` +
+        (!r.regra.keepFixed ? ' (o fixo deixa de valer ao bater a meta)' : '')
+      : 'Sem regra de comissão cadastrada';
+
+    const resumo: Cell[][] = [
+      [H(`Relatório de vendas — ${nome}`)],
+      [S('Mês'), S(mesLabel)],
+      [S('Gerado em'), S(new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }))],
+      [S('Considera'), S('Pedidos de venda direta do Tiny no mês (sem marketplace e sem cancelados)')],
+      [S('Base da comissão'), S('Valor vendido (total do pedido) − Frete')],
+      [],
+      [H('Totalizadores'), H('')],
+      [S('Pedidos'), N(r.pedidos)],
+      [S('Valor vendido (R$)'), N(r.bruto)],
+      [S('Frete (R$)'), N(r.frete)],
+      [S('Base da comissão (R$)'), N(r.vendas)],
+      [S('Ticket médio — valor vendido (R$)'), N(ticketMedio)],
+      [S('Ticket médio — base (R$)'), N(ticketBase)],
+      [],
+      [H('Meta × Atingido'), H('')],
+      [
+        S(r.metaDoMes != null ? 'Meta do mês (R$) — definida só para este mês' : 'Meta do mês (R$) — meta padrão da regra'),
+        c ? N(c.meta) : S('—'),
+      ],
+      [S('Atingido (R$)'), N(r.vendas)],
+      [S('Atingimento'), S(c ? pct(c.atingimento) : '—')],
+      [
+        S(c && c.bateuMeta ? 'Acima da meta (R$)' : 'Falta para a meta (R$)'),
+        c ? N(r2(Math.abs(r.vendas - c.meta))) : S('—'),
+      ],
+      [],
+      [H('Comissão'), H('')],
+      [S('Regra'), S(regraTxt)],
+      [S('Fixo (R$)'), c ? N(c.fixo) : S('—')],
+      [S('Base do % (R$)'), c ? N(c.baseVariavel) : S('—')],
+      [S('Variável (R$)'), c ? N(c.variavel) : S('—')],
+      [H('Comissão total (R$)'), c ? N(c.total) : S(r.temRegra ? 'regra inativa' : 'sem regra')],
+    ];
+    if (r.fretePendente > 0) {
+      resumo.push([], [
+        S('Atenção'),
+        S(`${r.fretePendente} pedido(s) ainda sem frete apurado no Tiny — entram pelo valor cheio até a apuração.`),
+      ]);
+    }
+
+    const pedidos: Cell[][] = [
+      ['Número', 'Data', 'Situação', 'Cliente', 'Valor vendido (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Frete apurado'].map(H),
+    ];
+    let tv = 0;
+    let tf = 0;
+    let tb = 0;
+    for (const d of docs) {
+      const valor = Number(d.valor ?? 0);
+      const frete = Number(d.frete ?? 0);
+      const base = Math.max(valor - frete, 0);
+      tv += valor;
+      tf += frete;
+      tb += base;
+      pedidos.push([
+        S(d.numero ?? ''),
+        S(d.data ? new Date(d.data).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }) : ''),
+        S(d.situacao ?? ''),
+        S(d.cliente ?? ''),
+        N(r2(valor)),
+        N(r2(frete)),
+        N(r2(base)),
+        S(d.apurado ? 'sim' : 'não'),
+      ]);
+    }
+    pedidos.push([H(`Total (${docs.length} pedidos)`), S(''), S(''), S(''), N(r2(tv)), N(r2(tf)), N(r2(tb)), S('')]);
+
+    const slug =
+      nome
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^A-Za-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .toLowerCase() || 'vendedor';
+    return {
+      buffer: buildXlsx([
+        { name: 'Resumo', rows: resumo },
+        { name: 'Pedidos', rows: pedidos },
+      ]),
+      fileName: `vendas_${slug}_${month}.xlsx`,
+    };
+  }
+
   // ── internos ───────────────────────────────────────────────────────
 
   private range(month: string) {

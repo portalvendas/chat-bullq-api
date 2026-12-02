@@ -51,9 +51,13 @@ export class FiscalCloseController {
   }
 
   @Get('overview')
-  @ApiOperation({ summary: 'Notas a validar, pedidos sem nota, pedidos com nota (margem) e totais do mês (?month=AAAA-MM)' })
-  overview(@CurrentOrg('id') org: string, @Query('month') month?: string) {
-    return this.service.overview(org, month);
+  @ApiOperation({ summary: 'Fechamento do mês (?month=AAAA-MM): pedidos do mês × notas (qualquer emissão), notas a validar (?pendencias=todas), pedidos sem nota e fatura da fábrica' })
+  overview(
+    @CurrentOrg('id') org: string,
+    @Query('month') month?: string,
+    @Query('pendencias') pendencias?: string,
+  ) {
+    return this.service.overview(org, month, { pendencias: pendencias === 'todas' ? 'todas' : 'mes' });
   }
 
   @Patch('invoices/:id/link')

@@ -285,35 +285,121 @@ export class FiscalCloseService {
   // ── Visão geral ───────────────────────────────────────────────────────
 
   /**
-   * Tudo que a tela precisa, num request:
-   *  - notas a validar (sem vínculo / divergentes) — fila de trabalho, sem período;
-   *  - pedidos com N+ dias sem nota (desde a data de início) — fila de trabalho;
-   *  - pedidos com nota no MÊS (emissão da nota) com venda × custo × margem;
-   *  - totais do mês.
+   * FECHAMENTO POR MÊS DO PEDIDO (competência da venda). O pedido é feito no
+   * mês M e a fábrica fatura em até ~10 dias — muitas vezes já no mês M+1. Por
+   * isso o fechamento de M junta os pedidos CRIADOS em M com as notas
+   * vinculadas a eles, QUALQUER que seja o mês de emissão da nota.
+   * O mês M fica pronto para fechar quando passou o prazo (fim do mês + N dias)
+   * e não há pedido aguardando/sem nota.
+   *
+   * Em paralelo, a visão por EMISSÃO ("fatura da fábrica") lista as notas
+   * emitidas em M — o que a fábrica cobra no mês — indicando o mês do pedido
+   * de cada uma (notas de outubro de pedidos de setembro, por exemplo).
+   *
+   * `pendencias`: 'mes' (padrão) = notas a validar emitidas em M;
+   *               'todas' = todas as notas a validar.
    */
-  async overview(org: string, month?: string) {
+  async overview(org: string, month?: string, opts?: { pendencias?: 'mes' | 'todas' }) {
     const relinked = await this.relinkPending(org).catch(() => 0);
     const cfg = await this.getConfig(org);
     const { from, to } = monthRange(month);
     const now = Date.now();
+    const DAY = 86400000;
+    const allPend = opts?.pendencias === 'todas';
 
-    // 1) Notas a validar.
+    // 1) PEDIDOS DO MÊS (venda direta criada em M) × notas vinculadas (qualquer emissão).
+    const docs = await this.prisma.tinyDocument.findMany({
+      where: { ...VENDA_DIRETA, organizationId: org, data: { gte: from, lte: to } },
+      orderBy: { data: 'asc' },
+      take: 3000,
+      select: {
+        ...DOC_SELECT,
+        vendedor: true,
+        integration: { select: { label: true } },
+        fiscalReview: { select: { noInvoiceNeeded: true, nota: true } },
+        fiscalInvoices: {
+          where: { status: { in: ['vinculada', 'divergente'] } },
+          select: { id: true, numero: true, emissao: true, valorTotal: true, status: true },
+          orderBy: { emissao: 'asc' },
+        },
+      },
+    });
+    type PedStatus = 'com_nota' | 'conferir' | 'aguardando' | 'sem_nota' | 'dispensado';
+    const pedidos = docs.map((d) => {
+      const venda = num(d.valor);
+      const custo = d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0);
+      const dias = d.data ? Math.floor((now - d.data.getTime()) / DAY) : null;
+      let status: PedStatus;
+      if (d.fiscalInvoices.length) {
+        status = d.fiscalInvoices.some((n) => n.status === 'divergente') ? 'conferir' : 'com_nota';
+      } else if (d.fiscalReview?.noInvoiceNeeded) status = 'dispensado';
+      else status = dias != null && dias >= cfg.staleDays ? 'sem_nota' : 'aguardando';
+      const temNota = d.fiscalInvoices.length > 0;
+      return {
+        pedidoId: d.id,
+        pedido: d.numero,
+        empresa: d.integration?.label ?? null,
+        cliente: d.clienteNome,
+        vendedor: d.vendedor,
+        data: d.data,
+        dias,
+        venda: r2(venda),
+        custo: temNota ? r2(custo) : null,
+        margem: temNota ? r2(venda - custo) : null,
+        margemPct: temNota && venda > 0 ? Math.round(((venda - custo) / venda) * 1000) / 10 : null,
+        notas: d.fiscalInvoices.map((n) => ({
+          id: n.id,
+          numero: n.numero,
+          emissao: n.emissao,
+          valor: r2(num(n.valorTotal)),
+          // Nota emitida em outro mês que não o do pedido (normal: fatura no mês seguinte).
+          outroMes: !!n.emissao && monthKey(n.emissao) !== monthKey(d.data ?? n.emissao),
+        })),
+        status,
+        observacao:
+          status === 'sem_nota'
+            ? `Pedido de ${fmtDia(d.data)} há ${dias} dias sem nota fiscal do fornecedor.`
+            : status === 'aguardando'
+              ? `Dentro do prazo de faturamento (${dias ?? 0} de ${cfg.staleDays} dias).`
+              : null,
+        nota: d.fiscalReview?.nota ?? null,
+      };
+    });
+
+    const sumBy = (xs: typeof pedidos, f: (p: (typeof pedidos)[number]) => number) => r2(xs.reduce((s, p) => s + f(p), 0));
+    const comNota = pedidos.filter((p) => p.status === 'com_nota' || p.status === 'conferir');
+    const aguardando = pedidos.filter((p) => p.status === 'aguardando');
+    const semNotaMes = pedidos.filter((p) => p.status === 'sem_nota');
+    const dispensados = pedidos.filter((p) => p.status === 'dispensado');
+    const vendaComNota = sumBy(comNota, (p) => p.venda);
+    const custo = sumBy(comNota, (p) => p.custo ?? 0);
+    const base = pedidos.length - dispensados.length;
+    // Prazo para fechar M: fim do mês + N dias (tempo de fabricação/faturamento).
+    const prazo = new Date(to.getTime() + cfg.staleDays * DAY);
+    const fechamento = {
+      prazo,
+      prazoPassou: now > prazo.getTime(),
+      pronto: now > prazo.getTime() && aguardando.length === 0 && semNotaMes.length === 0,
+    };
+
+    // 2) Notas a validar (sem vínculo / conferir): emitidas em M, ou todas.
     const pendentes = await this.prisma.fiscalInvoice.findMany({
-      where: { organizationId: org, status: { in: ['sem_vinculo', 'divergente'] } },
+      where: {
+        organizationId: org,
+        status: { in: ['sem_vinculo', 'divergente'] },
+        ...(allPend ? {} : { emissao: { gte: from, lte: to } }),
+      },
       orderBy: [{ emissao: 'desc' }],
       take: 500,
       select: { ...INVOICE_LIST_SELECT, tinyDocument: { select: DOC_SELECT } },
     });
 
-    // 2) Pedidos sem nota há N+ dias.
-    const limite = new Date(now - cfg.staleDays * 86400000);
+    // 3) Pedidos sem nota de TODOS os meses (desde a data de início) — fila de trabalho.
+    const limite = new Date(now - cfg.staleDays * DAY);
     const semNota = await this.prisma.tinyDocument.findMany({
       where: {
+        ...VENDA_DIRETA,
         organizationId: org,
-        kind: 'PEDIDO',
-        isMarketplace: false,
-        natureza: { contains: 'venda', mode: 'insensitive' },
-        situacao: { notIn: EXCLUIDOS },
         data: { gte: cfg.startDate, lte: limite },
         fiscalInvoices: { none: { status: { in: ['vinculada', 'divergente'] } } },
         OR: [{ fiscalReview: null }, { fiscalReview: { noInvoiceNeeded: false } }],
@@ -328,73 +414,52 @@ export class FiscalCloseService {
       },
     });
 
-    // 3) Pedidos com nota no mês (pela emissão da nota).
+    // 4) FATURA DA FÁBRICA: notas EMITIDAS em M (o que o fornecedor cobra no mês).
     const notasMes = await this.prisma.fiscalInvoice.findMany({
       where: { organizationId: org, emissao: { gte: from, lte: to } },
       orderBy: { emissao: 'desc' },
       select: { ...INVOICE_LIST_SELECT, tinyDocument: { select: DOC_SELECT } },
     });
-    // Custo do pedido = TODAS as notas vinculadas a ele (inclusive de outros meses).
-    const docIds = [...new Set(notasMes.map((n) => n.tinyDocumentId).filter(Boolean))] as string[];
-    const allForDocs = docIds.length
-      ? await this.prisma.fiscalInvoice.findMany({
-          where: { organizationId: org, tinyDocumentId: { in: docIds }, status: { in: ['vinculada', 'divergente'] } },
-          select: { tinyDocumentId: true, numero: true, valorTotal: true },
-        })
-      : [];
-    const custoByDoc = new Map<string, { custo: number; notas: string[] }>();
-    for (const n of allForDocs) {
-      const k = n.tinyDocumentId!;
-      const c = custoByDoc.get(k) ?? { custo: 0, notas: [] };
-      c.custo += num(n.valorTotal);
-      if (n.numero) c.notas.push(n.numero);
-      custoByDoc.set(k, c);
-    }
-    const pedidosMes = new Map<string, any>();
-    for (const n of notasMes) {
-      if (!n.tinyDocument || !['vinculada', 'divergente'].includes(n.status)) continue;
-      const d = n.tinyDocument;
-      if (pedidosMes.has(d.id)) continue;
-      const venda = num(d.valor);
-      const c = custoByDoc.get(d.id) ?? { custo: 0, notas: [] };
-      pedidosMes.set(d.id, {
-        pedidoId: d.id,
-        pedido: d.numero,
-        cliente: d.clienteNome,
-        dataPedido: d.data,
-        venda: r2(venda),
-        custo: r2(c.custo),
-        margem: r2(venda - c.custo),
-        margemPct: venda > 0 ? Math.round(((venda - c.custo) / venda) * 1000) / 10 : null,
-        notas: c.notas,
-        divergente: n.status === 'divergente',
-      });
-    }
-    const vinculados = [...pedidosMes.values()].sort((a, b) => (a.margemPct ?? 0) - (b.margemPct ?? 0));
-
-    const totalNotas = notasMes.reduce((s, n) => s + num(n.valorTotal), 0);
-    const venda = vinculados.reduce((s, p) => s + p.venda, 0);
-    const custo = vinculados.reduce((s, p) => s + p.custo, 0);
+    const keyM = monthKey(from);
+    const valorFatura = notasMes.reduce((s, n) => s + num(n.valorTotal), 0);
+    const doMesAnterior = notasMes.filter(
+      (n) => n.tinyDocument?.data && monthKey(n.tinyDocument.data) < keyM,
+    );
 
     return {
-      month: month ?? monthKey(new Date()),
+      month: monthKey(from),
       config: { startDate: cfg.startDate, staleDays: cfg.staleDays },
       relinked,
+      fechamento,
       totais: {
-        notasMes: notasMes.length,
-        valorNotasMes: r2(totalNotas),
-        pedidosComNota: vinculados.length,
-        venda: r2(venda),
-        custo: r2(custo),
-        margem: r2(venda - custo),
-        margemPct: venda > 0 ? Math.round(((venda - custo) / venda) * 1000) / 10 : null,
+        // Mês do pedido (competência da venda)
+        pedidosMes: pedidos.length,
+        vendaMes: sumBy(pedidos, (p) => p.venda),
+        pedidosComNota: comNota.length,
+        vendaComNota,
+        custo,
+        margem: r2(vendaComNota - custo),
+        margemPct: vendaComNota > 0 ? Math.round(((vendaComNota - custo) / vendaComNota) * 1000) / 10 : null,
+        coberturaPct: base > 0 ? Math.round((comNota.length / base) * 1000) / 10 : null,
+        aguardando: aguardando.length,
+        valorAguardando: sumBy(aguardando, (p) => p.venda),
+        semNotaMes: semNotaMes.length,
+        valorSemNotaMes: sumBy(semNotaMes, (p) => p.venda),
+        dispensados: dispensados.length,
+        // Filas de trabalho
         notasAValidar: pendentes.length,
         pedidosSemNota: semNota.length,
         valorPedidosSemNota: r2(semNota.reduce((s, d) => s + num(d.valor), 0)),
+        // Mês de emissão (fatura da fábrica)
+        notasMes: notasMes.length,
+        valorNotasMes: r2(valorFatura),
+        notasDePedidosAnteriores: doMesAnterior.length,
+        valorNotasDePedidosAnteriores: r2(doMesAnterior.reduce((s, n) => s + num(n.valorTotal), 0)),
       },
+      pedidosDoMes: pedidos,
       notasAValidar: pendentes.map((n) => this.invoiceOut(n)),
       pedidosSemNota: semNota.map((d) => {
-        const dias = d.data ? Math.floor((now - d.data.getTime()) / 86400000) : null;
+        const dias = d.data ? Math.floor((now - d.data.getTime()) / DAY) : null;
         return {
           pedidoId: d.id,
           pedido: d.numero,
@@ -409,7 +474,6 @@ export class FiscalCloseService {
           nota: d.fiscalReview?.nota ?? null,
         };
       }),
-      pedidosComNota: vinculados,
       notasDoMes: notasMes.map((n) => this.invoiceOut(n)),
     };
   }
@@ -429,6 +493,8 @@ export class FiscalCloseService {
       nota: n.nota,
       matchedBy: n.matchedBy,
       referencia: refs.map((r) => [r.nome, r.numero, r.transportadora].filter(Boolean).join(' ')).join(' · ') || null,
+      /** Mês (AAAA-MM) do pedido vinculado — nota de outubro de pedido de setembro etc. */
+      mesPedido: n.tinyDocument?.data ? monthKey(n.tinyDocument.data) : null,
       pedido: n.tinyDocument
         ? {
             id: n.tinyDocument.id,
@@ -605,6 +671,14 @@ export class FiscalCloseService {
 }
 
 // ── auxiliares ────────────────────────────────────────────────────────────
+
+/** Pedido de venda direta (mesma regra de Pedidos & Orçamentos e Comissões). */
+const VENDA_DIRETA = {
+  kind: 'PEDIDO',
+  isMarketplace: false,
+  natureza: { contains: 'venda', mode: 'insensitive' as const },
+  situacao: { notIn: EXCLUIDOS },
+};
 
 const DOC_SELECT = {
   id: true,

@@ -1,5 +1,5 @@
 import { deflateRawSync } from 'zlib';
-import { extractOrderRefs, nameMatches, parseNfeXml } from './nfe-parser.util';
+import { extractOrderRefs, nameMatches, parseNfeDetail, parseNfeXml } from './nfe-parser.util';
 import { isZip, readZipEntries } from './zip-reader.util';
 
 const XML = `<?xml version="1.0" encoding="UTF-8"?><nfeProc xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00"><NFe><infNFe versao="4.00" Id="NFe41261100000000000100550010000000011000000011"><ide><natOp>VENDA DE MERCADORIAS</natOp><serie>1</serie><nNF>1</nNF><dhEmi>2026-11-26T10:52:23-03:00</dhEmi><tpNF>1</tpNF></ide><emit><CNPJ>00000000000100</CNPJ><xNome>FABRICA TESTE LTDA</xNome><xFant>Fabrica</xFant></emit><dest><CNPJ>11111111000111</CNPJ><xNome>LOJA TESTE</xNome></dest><det nItem="1"><prod><cProd>A1</cProd><xProd>DIVISOR &amp; ORGANIZADOR</xProd><qCom>2.0000</qCom><vProd>100.00</vProd></prod><infAdProd>LARG: 500mm  PROF: 411mm  HELENA 11914 BRASPRESS</infAdProd></det><total><ICMSTot><vProd>100.00</vProd><vFrete>0.00</vFrete><vDesc>0.00</vDesc><vNF>100.00</vNF></ICMSTot></total><infAdic><infCpl>SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.. HELENA 11914 BRASPRESS</infCpl></infAdic></infNFe></NFe><protNFe><infProt><chNFe>41261100000000000100550010000000011000000011</chNFe><cStat>100</cStat></infProt></protNFe></nfeProc>`;
@@ -46,6 +46,19 @@ describe('nfe-parser', () => {
   });
   it('rejeita XML que não é NF-e', () => {
     expect(() => parseNfeXml('<foo/>')).toThrow();
+    expect(() => parseNfeDetail('<foo/>')).toThrow();
+  });
+  it('detalhe para a tela: itens, totais, observação e protocolo', () => {
+    const d = parseNfeDetail(XML);
+    expect(d.numero).toBe('1');
+    expect(d.tipo).toBe('saida');
+    expect(d.emitente.doc).toBe('00000000000100');
+    expect(d.itens).toHaveLength(1);
+    expect(d.itens[0]).toMatchObject({ n: 1, codigo: 'A1', descricao: 'DIVISOR & ORGANIZADOR', quantidade: 2, valor: 100 });
+    expect(d.totais.total).toBe(100);
+    expect(d.infCpl).toContain('HELENA 11914 BRASPRESS');
+    expect(d.protocolo?.status).toBe('100');
+    expect(d.duplicatas).toEqual([]);
   });
 });
 

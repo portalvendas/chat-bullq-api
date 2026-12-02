@@ -84,6 +84,12 @@ export class FiscalCloseController {
     return this.service.reviewInvoice(org, userId, id, { acao, nota });
   }
 
+  @Get('invoices/:id')
+  @ApiOperation({ summary: 'Detalhe da nota (itens, observação, totais, transporte, protocolo) + conferência com o pedido' })
+  invoice(@CurrentOrg('id') org: string, @Param('id') id: string) {
+    return this.service.invoiceDetail(org, id);
+  }
+
   @Get('invoices/:id/xml')
   @ApiOperation({ summary: 'Baixa o XML original da nota' })
   async xml(@CurrentOrg('id') org: string, @Param('id') id: string, @Res() res: Response) {

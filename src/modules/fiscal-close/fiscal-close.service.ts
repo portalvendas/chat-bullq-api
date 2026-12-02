@@ -2,7 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { isZip, readZipEntries, ZipReadError } from './zip-reader.util';
-import { nameMatches, NfeParseError, parseNfeXml, type OrderRef, type ParsedNfe } from './nfe-parser.util';
+import { nameMatches, NfeParseError, parseNfeDetail, parseNfeXml, type NfeDetail, type OrderRef, type ParsedNfe } from './nfe-parser.util';
 
 /** Situações do Tiny que não são venda efetiva. */
 const EXCLUIDOS = ['Cancelada', 'Dados Incompletos', 'Removido'];
@@ -631,6 +631,106 @@ export class FiscalCloseService {
       situacao: d.situacao,
       empresa: d.integration?.label ?? null,
     }));
+  }
+
+  /**
+   * Detalhe da nota para conferência na tela (estilo DANFE): dados do XML
+   * original (itens, observação, totais, transporte, cobrança, protocolo) +
+   * o vínculo com o pedido e a conferência venda × custo.
+   * O XML é relido aqui (não na listagem) — só ao abrir a nota.
+   */
+  async invoiceDetail(org: string, id: string) {
+    const inv = await this.prisma.fiscalInvoice.findFirst({
+      where: { id, organizationId: org },
+      select: {
+        ...INVOICE_LIST_SELECT,
+        chave: true,
+        statusSefaz: true,
+        fileName: true,
+        createdAt: true,
+        validatedAt: true,
+        xml: true,
+        tinyDocument: {
+          select: {
+            ...DOC_SELECT,
+            vendedor: true,
+            integration: { select: { label: true } },
+            fiscalInvoices: {
+              where: { status: { in: ['vinculada', 'divergente'] } },
+              select: { id: true, numero: true, emissao: true, valorTotal: true, status: true },
+              orderBy: { emissao: 'asc' },
+            },
+          },
+        },
+      },
+    });
+    if (!inv) throw new NotFoundException('Nota não encontrada');
+
+    let nfe: NfeDetail | null = null;
+    let erroLeitura: string | null = null;
+    try {
+      nfe = parseNfeDetail(inv.xml);
+    } catch (e) {
+      // XML salvo já passou pelo parser no upload; falha aqui é inesperada.
+      erroLeitura = (e as Error).message;
+      this.logger.warn(`invoiceDetail: falha ao reler XML da nota ${id} (org ${org}): ${erroLeitura}`);
+    }
+
+    const doc = inv.tinyDocument;
+    const refs = (Array.isArray(inv.refs) ? inv.refs : []) as unknown as OrderRef[];
+    let conferencia: {
+      venda: number;
+      custo: number;
+      margem: number;
+      margemPct: number | null;
+      nomeConfere: boolean | null;
+      notasDoPedido: Array<{ id: string; numero: string | null; emissao: Date | null; valor: number; atual: boolean }>;
+    } | null = null;
+    if (doc) {
+      const venda = num(doc.valor);
+      // Custo do pedido = TODAS as notas vinculadas a ele (pode haver mais de uma).
+      const notas = doc.fiscalInvoices.length ? doc.fiscalInvoices : [];
+      const custo = notas.reduce((s, n) => s + num(n.valorTotal), 0);
+      conferencia = {
+        venda: r2(venda),
+        custo: r2(custo),
+        margem: r2(venda - custo),
+        margemPct: venda > 0 && notas.length ? Math.round(((venda - custo) / venda) * 1000) / 10 : null,
+        nomeConfere: refs.length ? nameMatches(refs[0].nome, doc.clienteNome) : null,
+        notasDoPedido: notas.map((n) => ({
+          id: n.id,
+          numero: n.numero,
+          emissao: n.emissao,
+          valor: r2(num(n.valorTotal)),
+          atual: n.id === inv.id,
+        })),
+      };
+    }
+
+    return {
+      ...this.invoiceOut(inv),
+      chave: inv.chave,
+      statusSefaz: inv.statusSefaz,
+      arquivo: inv.fileName,
+      enviadaEm: inv.createdAt,
+      validadaEm: inv.validatedAt,
+      refs,
+      pedido: doc
+        ? {
+            id: doc.id,
+            numero: doc.numero,
+            cliente: doc.clienteNome,
+            valor: r2(num(doc.valor)),
+            data: doc.data,
+            situacao: doc.situacao,
+            vendedor: doc.vendedor,
+            empresa: doc.integration?.label ?? null,
+          }
+        : null,
+      conferencia,
+      nfe,
+      erroLeitura,
+    };
   }
 
   async invoiceXml(org: string, id: string): Promise<{ fileName: string; xml: string }> {

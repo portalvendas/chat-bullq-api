@@ -223,3 +223,209 @@ export function nameMatches(refName: string | null, cliente: string | null): boo
   if (!a.length || !b.size) return null; // sem dado para comparar
   return a.some((t) => b.has(t));
 }
+
+// ── Detalhe completo (visualização da nota na tela, estilo DANFE) ─────────
+
+export interface NfeParty {
+  nome: string | null;
+  fantasia: string | null;
+  doc: string | null;
+  ie: string | null;
+  endereco: string | null;
+  telefone: string | null;
+  email: string | null;
+}
+
+export interface NfeDetailItem {
+  n: number;
+  codigo: string | null;
+  descricao: string | null;
+  ncm: string | null;
+  cfop: string | null;
+  unidade: string | null;
+  quantidade: number | null;
+  valorUnitario: number | null;
+  valor: number | null;
+  desconto: number | null;
+  ipi: number | null;
+  icms: number | null;
+  infAdProd: string | null;
+}
+
+export interface NfeDetail {
+  chave: string | null;
+  numero: string | null;
+  serie: string | null;
+  modelo: string | null;
+  emissao: string | null;
+  saida: string | null;
+  natOp: string | null;
+  tipo: 'entrada' | 'saida' | null;
+  emitente: NfeParty;
+  destinatario: NfeParty;
+  itens: NfeDetailItem[];
+  totais: {
+    produtos: number | null;
+    frete: number | null;
+    seguro: number | null;
+    desconto: number | null;
+    outros: number | null;
+    ipi: number | null;
+    icms: number | null;
+    icmsSt: number | null;
+    total: number | null;
+  };
+  transporte: {
+    modalidade: string | null;
+    transportadora: string | null;
+    doc: string | null;
+    volumes: number | null;
+    especie: string | null;
+    pesoBruto: number | null;
+    pesoLiquido: number | null;
+  };
+  duplicatas: Array<{ numero: string | null; vencimento: string | null; valor: number | null }>;
+  pagamentos: Array<{ forma: string; valor: number | null }>;
+  infCpl: string | null;
+  infAdFisco: string | null;
+  protocolo: { numero: string | null; data: string | null; status: string | null; motivo: string | null } | null;
+}
+
+const MOD_FRETE: Record<string, string> = {
+  '0': 'Por conta do emitente (CIF)',
+  '1': 'Por conta do destinatário (FOB)',
+  '2': 'Por conta de terceiros',
+  '3': 'Próprio, do remetente',
+  '4': 'Próprio, do destinatário',
+  '9': 'Sem frete',
+};
+const T_PAG: Record<string, string> = {
+  '01': 'Dinheiro',
+  '02': 'Cheque',
+  '03': 'Cartão de crédito',
+  '04': 'Cartão de débito',
+  '05': 'Crédito loja',
+  '10': 'Vale alimentação',
+  '11': 'Vale refeição',
+  '12': 'Vale presente',
+  '13': 'Vale combustível',
+  '15': 'Boleto',
+  '16': 'Depósito',
+  '17': 'PIX',
+  '18': 'Transferência',
+  '19': 'Fidelidade / cashback',
+  '90': 'Sem pagamento',
+  '99': 'Outros',
+};
+
+function party(xml: string | null, enderTag: 'enderEmit' | 'enderDest'): NfeParty {
+  const end = block(xml, enderTag);
+  const cep = digits(text(end, 'CEP'));
+  const endereco =
+    [
+      [text(end, 'xLgr'), text(end, 'nro')].filter(Boolean).join(', '),
+      text(end, 'xCpl'),
+      text(end, 'xBairro'),
+      [text(end, 'xMun'), text(end, 'UF')].filter(Boolean).join('/'),
+      cep ? `CEP ${cep.replace(/^(\d{5})(\d{3})$/, '$1-$2')}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ') || null;
+  return {
+    nome: text(xml, 'xNome'),
+    fantasia: text(xml, 'xFant'),
+    doc: digits(text(xml, 'CNPJ') ?? text(xml, 'CPF')),
+    ie: text(xml, 'IE'),
+    endereco,
+    telefone: text(end, 'fone'),
+    email: text(xml, 'email'),
+  };
+}
+
+/**
+ * Lê TUDO o que a tela mostra de uma NF-e já salva (o XML original fica no
+ * banco, então não precisa de migração para novos campos).
+ * Ex.: parseNfeDetail(xml).itens[0] → { n: 1, descricao: "BALCÃO …", ncm: "94034000", cfop: "6101", quantidade: 1, valorUnitario: 850, valor: 850, … }
+ */
+export function parseNfeDetail(xmlRaw: string): NfeDetail {
+  const xml = xmlRaw.replace(/^﻿/, '');
+  const infMatch = /<(?:[\w-]+:)?infNFe\b([^>]*)>([\s\S]*?)<\/(?:[\w-]+:)?infNFe>/.exec(xml);
+  if (!infMatch) throw new NfeParseError('Não é um XML de NF-e (sem infNFe)');
+  const inf = infMatch[2];
+  const prot = block(xml, 'infProt');
+  const ide = block(inf, 'ide');
+  const tot = block(block(inf, 'total'), 'ICMSTot');
+  const transp = block(inf, 'transp');
+  const transporta = block(transp, 'transporta');
+  const vol = block(transp, 'vol');
+  const infAdic = block(inf, 'infAdic');
+  const tpNF = text(ide, 'tpNF');
+
+  const itens: NfeDetailItem[] = blocks(inf, 'det').map((d, i) => {
+    const prod = block(d, 'prod');
+    const imp = block(d, 'imposto');
+    return {
+      n: i + 1,
+      codigo: text(prod, 'cProd'),
+      descricao: text(prod, 'xProd'),
+      ncm: text(prod, 'NCM'),
+      cfop: text(prod, 'CFOP'),
+      unidade: text(prod, 'uCom'),
+      quantidade: num(text(prod, 'qCom')),
+      valorUnitario: num(text(prod, 'vUnCom')),
+      valor: num(text(prod, 'vProd')),
+      desconto: num(text(prod, 'vDesc')),
+      ipi: num(text(block(imp, 'IPI'), 'vIPI')),
+      icms: num(text(block(imp, 'ICMS'), 'vICMS')),
+      infAdProd: text(d, 'infAdProd'),
+    };
+  });
+
+  return {
+    chave: digits(text(prot, 'chNFe')) ?? /Id="NFe(\d{44})"/.exec(infMatch[1])?.[1] ?? null,
+    numero: text(ide, 'nNF'),
+    serie: text(ide, 'serie'),
+    modelo: text(ide, 'mod'),
+    emissao: text(ide, 'dhEmi') ?? text(ide, 'dEmi'),
+    saida: text(ide, 'dhSaiEnt') ?? text(ide, 'dSaiEnt'),
+    natOp: text(ide, 'natOp'),
+    tipo: tpNF === '0' ? 'entrada' : tpNF === '1' ? 'saida' : null,
+    emitente: party(block(inf, 'emit'), 'enderEmit'),
+    destinatario: party(block(inf, 'dest'), 'enderDest'),
+    itens,
+    totais: {
+      produtos: num(text(tot, 'vProd')),
+      frete: num(text(tot, 'vFrete')),
+      seguro: num(text(tot, 'vSeg')),
+      desconto: num(text(tot, 'vDesc')),
+      outros: num(text(tot, 'vOutro')),
+      ipi: num(text(tot, 'vIPI')),
+      icms: num(text(tot, 'vICMS')),
+      icmsSt: num(text(tot, 'vST')),
+      total: num(text(tot, 'vNF')),
+    },
+    transporte: {
+      modalidade: MOD_FRETE[text(transp, 'modFrete') ?? ''] ?? null,
+      transportadora: text(transporta, 'xNome'),
+      doc: digits(text(transporta, 'CNPJ') ?? text(transporta, 'CPF')),
+      volumes: num(text(vol, 'qVol')),
+      especie: text(vol, 'esp'),
+      pesoBruto: num(text(vol, 'pesoB')),
+      pesoLiquido: num(text(vol, 'pesoL')),
+    },
+    duplicatas: blocks(block(inf, 'cobr'), 'dup').map((d) => ({
+      numero: text(d, 'nDup'),
+      vencimento: text(d, 'dVenc'),
+      valor: num(text(d, 'vDup')),
+    })),
+    pagamentos: blocks(block(inf, 'pag'), 'detPag').map((p) => {
+      const cod = text(p, 'tPag') ?? '';
+      return { forma: T_PAG[cod] ?? (text(p, 'xPag') || `Código ${cod || '—'}`), valor: num(text(p, 'vPag')) };
+    }),
+    infCpl: text(infAdic, 'infCpl'),
+    infAdFisco: text(infAdic, 'infAdFisco'),
+    protocolo: prot
+      ? { numero: text(prot, 'nProt'), data: text(prot, 'dhRecbto'), status: text(prot, 'cStat'), motivo: text(prot, 'xMotivo') }
+      : null,
+  };
+}

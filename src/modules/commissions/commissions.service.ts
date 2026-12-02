@@ -5,6 +5,7 @@ import { TinyService } from '../tiny-erp/tiny.service';
 import { buildXlsx, H, S, N } from '../dashboard/xlsx-lite.util';
 import type { Cell } from '../dashboard/xlsx-lite.util';
 import { calcCommission, monthRange, type PercentBase } from './commission.calc';
+import { comprovanteStatus } from '../tiny-erp/receipt-status.util';
 
 /** Mesma regra de "venda efetiva" do Pedidos & Propostas. */
 const EXCLUIDOS = ['Cancelada', 'Dados Incompletos', 'Removido'];
@@ -283,12 +284,55 @@ export class CommissionsService {
     if (!r) throw new NotFoundException(`Vendedor "${nome}" sem vendas ou regra em ${month}`);
     const { from, to } = this.range(month);
 
+    // Comprovantes por pedido (subconsulta lateral expõe só os agregados, sem
+    // colidir com as colunas de tiny_documents usadas em salesWhere/FRETE).
     const docs = await this.prisma.$queryRaw<any[]>`
       SELECT numero, data, situacao, cliente_nome AS cliente, valor::float8 AS valor,
-             (${FRETE})::float8 AS frete, ${APURADO} AS apurado
+             (${FRETE})::float8 AS frete, ${APURADO} AS apurado,
+             COALESCE(rc.qtd, 0)::int AS comp_qtd,
+             COALESCE(rc.soma, 0)::float8 AS comp_soma,
+             COALESCE(rc.nao_comp, 0)::int AS comp_nao_comp,
+             COALESCE(rc.falhou, 0)::int AS comp_falhou
       FROM tiny_documents
+      LEFT JOIN LATERAL (
+        SELECT count(*) AS qtd,
+               sum(r.valor) AS soma,
+               count(*) FILTER (WHERE r.eh_comprovante = false) AS nao_comp,
+               count(*) FILTER (WHERE r.status_extracao = 'falhou' AND r.valor IS NULL) AS falhou
+        FROM tiny_receipts r
+        WHERE r.tiny_document_id = tiny_documents.id
+      ) rc ON true
       WHERE ${this.salesWhere(org, from, to)} AND ${VEND_EXPR} = ${nome}
       ORDER BY data, numero`;
+    const brlTxt = (n: number) => n.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+    /**
+     * Comprovante do pedido: tem? É válido?
+     * Válido = soma dos comprovantes confere com o total do pedido E nenhum
+     * arquivo foi apontado pela IA como "não é comprovante de pagamento".
+     */
+    const comprovanteDe = (d: any) => {
+      const valor = Number(d.valor ?? 0);
+      const soma = Number(d.comp_soma ?? 0);
+      const st = comprovanteStatus('PEDIDO', valor, d.comp_qtd, soma);
+      if (st === 'sem') return { tem: false, valido: false, situacao: 'Sem comprovante' };
+      if (d.comp_nao_comp > 0)
+        return { tem: true, valido: false, situacao: 'Inválido — arquivo não parece comprovante de pagamento' };
+      if (st === 'confere') return { tem: true, valido: true, situacao: 'Válido — valor confere com o pedido' };
+      if (st === 'parcial')
+        return {
+          tem: true,
+          valido: false,
+          situacao:
+            d.comp_falhou > 0
+              ? 'Conferir — não foi possível ler o valor do comprovante'
+              : `Parcial — falta ${brlTxt(Math.round((valor - soma) * 100) / 100)}`,
+        };
+      return { tem: true, valido: false, situacao: `Excedente — ${brlTxt(Math.round((soma - valor) * 100) / 100)} a mais` };
+    };
+    const comps = docs.map(comprovanteDe);
+    const compValidos = comps.filter((x) => x.valido).length;
+    const compSem = comps.filter((x) => !x.tem).length;
+    const compPendentes = comps.length - compValidos - compSem;
 
     const c = r.calc;
     const mesLabel = new Date(from.getTime() + 86400000).toLocaleDateString('pt-BR', {
@@ -340,6 +384,13 @@ export class CommissionsService {
       [S('Variável (R$)'), c ? N(c.variavel) : S('—')],
       [H('Comissão total (R$)'), c ? N(c.total) : S(r.temRegra ? 'regra inativa' : 'sem regra')],
     ];
+    resumo.push(
+      [],
+      [H('Comprovantes de pagamento'), H('')],
+      [S('Pedidos com comprovante válido'), S(`${compValidos} de ${docs.length}`)],
+      [S('Pedidos com comprovante a conferir (parcial, excedente ou inválido)'), N(compPendentes)],
+      [S('Pedidos sem comprovante'), N(compSem)],
+    );
     if (r.fretePendente > 0) {
       resumo.push([], [
         S('Atenção'),
@@ -348,12 +399,16 @@ export class CommissionsService {
     }
 
     const pedidos: Cell[][] = [
-      ['Número', 'Data', 'Situação', 'Cliente', 'Valor vendido (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Frete apurado'].map(H),
+      [
+        'Número', 'Data', 'Situação', 'Cliente', 'Valor vendido (R$)', 'Frete (R$)', 'Base da comissão (R$)', 'Frete apurado',
+        'Possui comprovante', 'Qtd. comprovantes', 'Valor comprovado (R$)', 'Comprovante válido', 'Situação do comprovante',
+      ].map(H),
     ];
     let tv = 0;
     let tf = 0;
     let tb = 0;
-    for (const d of docs) {
+    for (const [i, d] of docs.entries()) {
+      const comp = comps[i];
       const valor = Number(d.valor ?? 0);
       const frete = Number(d.frete ?? 0);
       const base = Math.max(valor - frete, 0);
@@ -369,9 +424,17 @@ export class CommissionsService {
         N(r2(frete)),
         N(r2(base)),
         S(d.apurado ? 'sim' : 'não'),
+        S(comp.tem ? 'Sim' : 'Não'),
+        N(d.comp_qtd),
+        N(r2(Number(d.comp_soma ?? 0))),
+        S(comp.valido ? 'Sim' : 'Não'),
+        S(comp.situacao),
       ]);
     }
-    pedidos.push([H(`Total (${docs.length} pedidos)`), S(''), S(''), S(''), N(r2(tv)), N(r2(tf)), N(r2(tb)), S('')]);
+    pedidos.push([
+      H(`Total (${docs.length} pedidos)`), S(''), S(''), S(''), N(r2(tv)), N(r2(tf)), N(r2(tb)), S(''),
+      S(`${docs.length - compSem} com`), S(''), S(''), S(`${compValidos} válidos`), S(''),
+    ]);
 
     const slug =
       nome

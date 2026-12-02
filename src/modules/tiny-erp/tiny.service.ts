@@ -1,5 +1,6 @@
 import { Injectable, Logger, BadRequestException, NotFoundException } from '@nestjs/common';
 import { encryptString, isEncryptionEnabled } from '../../common/crypto/secret-cipher';
+import { comprovanteStatus, type ComprovanteStatus } from './receipt-status.util';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
@@ -2998,13 +2999,8 @@ export class TinyService {
     valor: number | null,
     count: number,
     soma: number,
-  ): 'sem' | 'parcial' | 'confere' | 'excedente' | 'na' {
-    if (kind !== 'PEDIDO') return 'na';
-    if (count === 0) return 'sem';
-    if (valor == null) return 'confere';
-    const diff = soma - valor;
-    if (Math.abs(diff) <= 0.01) return 'confere';
-    return diff < 0 ? 'parcial' : 'excedente';
+  ): ComprovanteStatus {
+    return comprovanteStatus(kind, valor, count, soma);
   }
 
   async listDocuments(

@@ -84,6 +84,12 @@ export class FiscalCloseController {
     return this.service.reviewInvoice(org, userId, id, { acao, nota });
   }
 
+  @Get('invoices/:id/suggestions')
+  @ApiOperation({ summary: 'Pedidos sugeridos para a nota (nome, número parecido, itens que faltam em pedidos parciais)' })
+  suggestions(@CurrentOrg('id') org: string, @Param('id') id: string) {
+    return this.service.invoiceSuggestions(org, id);
+  }
+
   @Get('invoices/:id')
   @ApiOperation({ summary: 'Detalhe da nota (itens, observação, totais, transporte, protocolo) + conferência com o pedido' })
   invoice(@CurrentOrg('id') org: string, @Param('id') id: string) {

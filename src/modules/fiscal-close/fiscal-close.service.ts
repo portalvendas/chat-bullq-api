@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { TinyService } from '../tiny-erp/tiny.service';
 import { faturamento, somaQuantidades, type Faturamento } from './invoicing-status.util';
+import { conferirItens, type ConferenciaItens, type NotaItem, type PedidoItem } from './item-match.util';
+import { sugerir, type Sugestao, type SugestaoCandidato, type SugestaoNota } from './suggest.util';
 import { isZip, readZipEntries, ZipReadError } from './zip-reader.util';
 import { nameMatches, NfeParseError, parseNfeDetail, parseNfeXml, type NfeDetail, type OrderRef, type ParsedNfe } from './nfe-parser.util';
 
@@ -12,6 +14,9 @@ const EXCLUIDOS = ['Cancelada', 'Dados Incompletos', 'Removido'];
 const DEFAULT_START = new Date('2026-09-01T03:00:00.000Z');
 const DEFAULT_STALE_DAYS = 20;
 const MAX_UPLOAD_XMLS = 3000;
+/** Pedido parcial sem nota nova há N+ dias = destacar para cobrar a fábrica (~tempo de fabricação). */
+const PARTIAL_ALERT_DAYS = 10;
+const DAY_MS = 86400000;
 
 type InvoiceStatus = 'vinculada' | 'divergente' | 'sem_vinculo' | 'ignorada';
 
@@ -400,12 +405,8 @@ export class FiscalCloseService {
         ...DOC_SELECT,
         vendedor: true,
         integration: { select: { label: true } },
-        fiscalReview: { select: { noInvoiceNeeded: true, nota: true, invoicingComplete: true, itensQtd: true } },
-        fiscalInvoices: {
-          where: { status: { in: ['vinculada', 'divergente'] } },
-          select: { id: true, numero: true, emissao: true, valorTotal: true, status: true, itens: true },
-          orderBy: { emissao: 'asc' },
-        },
+        fiscalReview: { select: ORDER_REVIEW_SELECT },
+        fiscalInvoices: ORDER_INVOICES_SELECT,
       },
     });
     type PedStatus = 'com_nota' | 'parcial' | 'conferir' | 'aguardando' | 'sem_nota' | 'dispensado';
@@ -414,14 +415,8 @@ export class FiscalCloseService {
       const custo = d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0);
       const dias = d.data ? Math.floor((now - d.data.getTime()) / DAY) : null;
       let status: PedStatus;
-      // Faturamento parcial: itens do pedido (Tiny) × soma das quantidades das notas.
-      const fat: Faturamento | null = d.fiscalInvoices.length
-        ? faturamento({
-            itensPedido: d.fiscalReview?.itensQtd != null ? num(d.fiscalReview.itensQtd) : null,
-            itensNotas: d.fiscalInvoices.reduce((s, n) => s + somaQuantidades(n.itens), 0),
-            manual: d.fiscalReview?.invoicingComplete ?? null,
-          })
-        : null;
+      // Faturamento parcial: itens do pedido (Tiny) × itens das notas (total e item a item).
+      const { fat, faltando } = orderInvoicing(d);
       if (d.fiscalInvoices.length) {
         status = d.fiscalInvoices.some((n) => n.status === 'divergente')
           ? 'conferir'
@@ -453,13 +448,13 @@ export class FiscalCloseService {
         })),
         status,
         faturamento: fat,
+        /** O que falta faturar, item a item (só quando a conferência é confiável). */
+        itensFaltando: faltando,
         /** Parcial: margem só com as notas que chegaram — fica fora da margem do mês. */
         margemProvisoria: fat?.status === 'parcial',
         observacao:
           fat?.status === 'parcial'
-            ? fat.origem === 'manual'
-              ? 'Aguardando outra nota da fábrica (marcado por você).'
-              : `Faturamento parcial: ${fat.itensNotas.toLocaleString('pt-BR')} de ${fat.itensPedido?.toLocaleString('pt-BR')} itens nas notas.`
+            ? parcialTexto(fat, faltando)
             : status === 'sem_nota'
             ? `Pedido de ${fmtDia(d.data)} há ${dias} dias sem nota fiscal do fornecedor.`
             : status === 'aguardando'
@@ -498,8 +493,20 @@ export class FiscalCloseService {
       },
       orderBy: [{ emissao: 'desc' }],
       take: 500,
-      select: { ...INVOICE_LIST_SELECT, tinyDocument: { select: DOC_SELECT } },
+      select: { ...INVOICE_LIST_SELECT, itens: true, tinyDocument: { select: DOC_SELECT } },
     });
+    // Sugestão de pedido para as notas SEM vínculo (1 clique para vincular).
+    // (limite de 60 notas por carga: o diálogo de vínculo calcula sob demanda para as demais)
+    const semVinculo = pendentes.filter((n) => n.status === 'sem_vinculo').slice(0, 60);
+    const sugestoes = semVinculo.length
+      ? await this.suggestionsFor(org, semVinculo, 3).catch((e) => {
+          this.logger.warn(`fechamento: sugestões falharam org=${org}: ${e?.message ?? e}`);
+          return new Map<string, Sugestao[]>();
+        })
+      : new Map<string, Sugestao[]>();
+
+    // 2b) FATURAMENTO PARCIAL de todos os meses (desde a data de início) — fila de trabalho.
+    const parciaisTodos = await this.partialQueue(org, cfg.startDate, now);
 
     // 3) Pedidos sem nota de TODOS os meses (desde a data de início) — fila de trabalho.
     const limite = new Date(now - cfg.staleDays * DAY);
@@ -557,6 +564,8 @@ export class FiscalCloseService {
         dispensados: dispensados.length,
         // Filas de trabalho
         notasAValidar: pendentes.length,
+        parciaisTodos: parciaisTodos.length,
+        parciaisAtrasados: parciaisTodos.filter((p) => p.atrasado).length,
         pedidosSemNota: semNota.length,
         valorPedidosSemNota: r2(semNota.reduce((s, d) => s + num(d.valor), 0)),
         // Mês de emissão (fatura da fábrica)
@@ -566,7 +575,9 @@ export class FiscalCloseService {
         valorNotasDePedidosAnteriores: r2(doMesAnterior.reduce((s, n) => s + num(n.valorTotal), 0)),
       },
       pedidosDoMes: pedidos,
-      notasAValidar: pendentes.map((n) => this.invoiceOut(n)),
+      notasAValidar: pendentes.map((n) => ({ ...this.invoiceOut(n), sugestoes: sugestoes.get(n.id) ?? [] })),
+      parciais: parciaisTodos,
+      parcialAlertaDias: PARTIAL_ALERT_DAYS,
       pedidosSemNota: semNota.map((d) => {
         const dias = d.data ? Math.floor((now - d.data.getTime()) / DAY) : null;
         return {
@@ -802,6 +813,7 @@ export class FiscalCloseService {
       notasDoPedido: Array<{ id: string; numero: string | null; emissao: Date | null; valor: number; atual: boolean; itens: number }>;
       faturamento: Faturamento | null;
       itensPedido: Array<{ descricao: string | null; sku: string | null; quantidade: number }> | null;
+      itensConferencia: ConferenciaItens | null;
     } | null = null;
     if (doc) {
       // Itens do pedido ainda não lidos (ou o pedido mudou): lê agora — 1 chamada ao Tiny.
@@ -839,6 +851,10 @@ export class FiscalCloseService {
             })
           : null,
         itensPedido: Array.isArray(review?.itensPedido) ? (review!.itensPedido as any[]) : null,
+        // Item a item: o que cada nota cobriu e o que falta.
+        itensConferencia: Array.isArray(review?.itensPedido) && (review!.itensPedido as any[]).length
+          ? conferirItens(review!.itensPedido as unknown as PedidoItem[], notasItens(notas))
+          : null,
       };
     }
 
@@ -866,6 +882,131 @@ export class FiscalCloseService {
       nfe,
       erroLeitura,
     };
+  }
+
+  /** Sugestões de pedido para UMA nota (diálogo de vínculo). Exclui o pedido já vinculado. */
+  async invoiceSuggestions(org: string, id: string): Promise<Sugestao[]> {
+    const inv = await this.prisma.fiscalInvoice.findFirst({
+      where: { id, organizationId: org },
+      select: { id: true, refs: true, emissao: true, itens: true, numero: true, tinyDocumentId: true },
+    });
+    if (!inv) throw new NotFoundException('Nota não encontrada');
+    const map = await this.suggestionsFor(org, [inv], 5);
+    return (map.get(inv.id) ?? []).filter((s) => s.pedidoId !== inv.tinyDocumentId);
+  }
+
+  /**
+   * Sugestões em lote: carrega UMA vez os pedidos candidatos (sem nota ou com
+   * faturamento parcial, na janela de datas das notas) e pontua cada nota.
+   */
+  private async suggestionsFor(
+    org: string,
+    invoices: Array<{ id: string; refs: unknown; emissao: Date | null; itens: unknown; numero: string | null }>,
+    limite: number,
+  ): Promise<Map<string, Sugestao[]>> {
+    const out = new Map<string, Sugestao[]>();
+    if (!invoices.length) return out;
+    const datas = invoices.map((i) => i.emissao?.getTime()).filter((t): t is number => t != null);
+    const max = datas.length ? Math.max(...datas) : Date.now();
+    const min = datas.length ? Math.min(...datas) : Date.now();
+    const docs = await this.prisma.tinyDocument.findMany({
+      where: {
+        ...VENDA_DIRETA,
+        organizationId: org,
+        data: { gte: new Date(min - 120 * DAY_MS), lte: new Date(max + 5 * DAY_MS) },
+      },
+      take: 5000,
+      orderBy: { data: 'desc' },
+      select: {
+        ...DOC_SELECT,
+        integration: { select: { label: true } },
+        fiscalReview: { select: { ...ORDER_REVIEW_SELECT, noInvoiceNeeded: true } },
+        fiscalInvoices: ORDER_INVOICES_SELECT,
+      },
+    });
+    const candidatos: SugestaoCandidato[] = [];
+    for (const d of docs) {
+      const temNota = d.fiscalInvoices.length > 0;
+      const { fat, faltando } = orderInvoicing(d);
+      const parcial = fat?.status === 'parcial';
+      if (temNota ? !parcial : !!d.fiscalReview?.noInvoiceNeeded) continue; // só sem nota ou parcial
+      candidatos.push({
+        id: d.id,
+        numero: d.numero,
+        cliente: d.clienteNome,
+        data: d.data,
+        valor: r2(num(d.valor)),
+        empresa: d.integration?.label ?? null,
+        parcial,
+        itensPedido: pedidoItens(d.fiscalReview?.itensPedido),
+        faltando,
+      });
+    }
+    for (const inv of invoices) {
+      const refs = (Array.isArray(inv.refs) ? inv.refs : []) as OrderRef[];
+      const nota: SugestaoNota = {
+        ref: refs[0] ? { numero: refs[0].numero, nome: refs[0].nome } : null,
+        emissao: inv.emissao,
+        itens: notaItens(inv.itens, inv.numero),
+      };
+      out.set(inv.id, sugerir(nota, candidatos, limite));
+    }
+    return out;
+  }
+
+  /**
+   * Fila "Faturamento parcial": pedidos (desde a data de início) com nota
+   * vinculada mas faturamento incompleto, com o que falta e há quantos dias
+   * chegou a última nota (≥ PARTIAL_ALERT_DAYS = atrasado, cobrar a fábrica).
+   */
+  private async partialQueue(org: string, startDate: Date, now: number) {
+    const docs = await this.prisma.tinyDocument.findMany({
+      where: {
+        ...VENDA_DIRETA,
+        organizationId: org,
+        data: { gte: startDate },
+        fiscalInvoices: { some: { status: { in: ['vinculada', 'divergente'] } } },
+      },
+      take: 3000,
+      orderBy: { data: 'asc' },
+      select: {
+        ...DOC_SELECT,
+        vendedor: true,
+        integration: { select: { label: true } },
+        fiscalReview: { select: { ...ORDER_REVIEW_SELECT, nota: true } },
+        fiscalInvoices: ORDER_INVOICES_SELECT,
+      },
+    });
+    const rows = [];
+    for (const d of docs) {
+      const { fat, faltando } = orderInvoicing(d);
+      if (fat?.status !== 'parcial') continue;
+      const ultima = d.fiscalInvoices.reduce<Date | null>(
+        (m, n) => (n.emissao && (!m || n.emissao > m) ? n.emissao : m),
+        null,
+      );
+      const diasUltimaNota = ultima ? Math.floor((now - ultima.getTime()) / DAY_MS) : null;
+      rows.push({
+        pedidoId: d.id,
+        pedido: d.numero,
+        empresa: d.integration?.label ?? null,
+        cliente: d.clienteNome,
+        vendedor: d.vendedor,
+        data: d.data,
+        venda: r2(num(d.valor)),
+        custo: r2(d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0)),
+        notas: d.fiscalInvoices.map((n) => ({ id: n.id, numero: n.numero, emissao: n.emissao, valor: r2(num(n.valorTotal)) })),
+        faturamento: fat,
+        itensFaltando: faltando,
+        ultimaNota: ultima,
+        diasUltimaNota,
+        atrasado: diasUltimaNota != null && diasUltimaNota >= PARTIAL_ALERT_DAYS,
+        observacao: parcialTexto(fat, faltando),
+        nota: d.fiscalReview?.nota ?? null,
+      });
+    }
+    // Mais atrasados primeiro.
+    return rows.sort((a, b) => (b.diasUltimaNota ?? 0) - (a.diasUltimaNota ?? 0));
   }
 
   async invoiceXml(org: string, id: string): Promise<{ fileName: string; xml: string }> {
@@ -953,4 +1094,77 @@ export function monthRange(month?: string): { from: Date; to: Date } {
   const from = new Date(Date.UTC(y, m - 1, 1, 3, 0, 0));
   const to = new Date(Date.UTC(y, m, 1, 3, 0, 0) - 1);
   return { from, to };
+}
+
+// ── Faturamento do pedido (compartilhado por mês, fila de parciais e sugestões) ──
+
+const ORDER_REVIEW_SELECT = {
+  noInvoiceNeeded: true,
+  nota: true,
+  invoicingComplete: true,
+  itensQtd: true,
+  itensPedido: true,
+} as const;
+
+const ORDER_INVOICES_SELECT = {
+  where: { status: { in: ['vinculada', 'divergente'] } },
+  select: { id: true, numero: true, emissao: true, valorTotal: true, status: true, itens: true },
+  orderBy: { emissao: 'asc' as const },
+};
+
+/** Itens do pedido salvos no snapshot (JSON) → PedidoItem[]. */
+function pedidoItens(json: unknown): PedidoItem[] | null {
+  if (!Array.isArray(json) || !json.length) return null;
+  return json.map((it: any) => ({ descricao: it?.descricao ?? null, sku: it?.sku ?? null, quantidade: Number(it?.quantidade) || 0 }));
+}
+
+/** Itens de UMA nota (JSON salvo no upload) → NotaItem[] com o número da NF. */
+function notaItens(json: unknown, numero: string | null): NotaItem[] {
+  if (!Array.isArray(json)) return [];
+  return json.map((it: any) => ({
+    descricao: it?.descricao ?? null,
+    codigo: it?.codigo ?? null,
+    quantidade: Number(it?.quantidade) || 0,
+    nota: numero,
+  }));
+}
+
+/** Itens de TODAS as notas vinculadas a um pedido. */
+function notasItens(notas: Array<{ numero: string | null; itens: unknown }>): NotaItem[] {
+  return notas.flatMap((n) => notaItens(n.itens, n.numero));
+}
+
+/**
+ * Faturamento de um pedido: completo/parcial (total de itens ou decisão
+ * manual) + o que falta item a item, quando a conferência é confiável.
+ */
+function orderInvoicing(d: {
+  fiscalInvoices: Array<{ numero: string | null; itens: unknown }>;
+  fiscalReview?: { invoicingComplete: boolean | null; itensQtd: Prisma.Decimal | null; itensPedido: unknown } | null;
+}): { fat: Faturamento | null; faltando: Array<{ descricao: string | null; quantidade: number }> | null } {
+  if (!d.fiscalInvoices.length) return { fat: null, faltando: null };
+  const fat = faturamento({
+    itensPedido: d.fiscalReview?.itensQtd != null ? num(d.fiscalReview.itensQtd) : null,
+    itensNotas: d.fiscalInvoices.reduce((s, n) => s + somaQuantidades(n.itens), 0),
+    manual: d.fiscalReview?.invoicingComplete ?? null,
+  });
+  let faltando: Array<{ descricao: string | null; quantidade: number }> | null = null;
+  const itens = pedidoItens(d.fiscalReview?.itensPedido);
+  if (fat.status === 'parcial' && itens) {
+    const conf = conferirItens(itens, notasItens(d.fiscalInvoices));
+    if (conf.confiavel) {
+      faltando = conf.itens.filter((i) => i.falta > 0).map((i) => ({ descricao: i.descricao, quantidade: i.falta }));
+      if (!faltando.length) faltando = null;
+    }
+  }
+  return { fat, faltando };
+}
+
+/** "Falta: 3× Nicho 40cm, 1× Painel" ou "Faturamento parcial: 2 de 5 itens nas notas." */
+function parcialTexto(fat: Faturamento, faltando: Array<{ descricao: string | null; quantidade: number }> | null): string {
+  if (fat.origem === 'manual') return 'Aguardando outra nota da fábrica (marcado por você).';
+  if (faltando?.length) {
+    return `Falta: ${faltando.map((f) => `${f.quantidade.toLocaleString('pt-BR')}× ${f.descricao ?? 'item'}`).join(', ')}.`;
+  }
+  return `Faturamento parcial: ${fat.itensNotas.toLocaleString('pt-BR')} de ${fat.itensPedido?.toLocaleString('pt-BR')} itens nas notas.`;
 }

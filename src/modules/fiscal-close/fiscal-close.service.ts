@@ -407,12 +407,14 @@ export class FiscalCloseService {
         integration: { select: { label: true } },
         fiscalReview: { select: ORDER_REVIEW_SELECT },
         fiscalInvoices: ORDER_INVOICES_SELECT,
+        fiscalAdjustments: ORDER_ADJ_SELECT,
       },
     });
     type PedStatus = 'com_nota' | 'parcial' | 'conferir' | 'aguardando' | 'sem_nota' | 'dispensado';
     const pedidos = docs.map((d) => {
       const venda = num(d.valor);
-      const custo = d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0);
+      // Custo = notas − abatimentos concedidos pela fábrica (nunca negativo).
+      const { custoNotas, abatimentos, custo } = orderCost(d);
       const dias = d.data ? Math.floor((now - d.data.getTime()) / DAY) : null;
       let status: PedStatus;
       // Faturamento parcial: itens do pedido (Tiny) × itens das notas (total e item a item).
@@ -436,6 +438,10 @@ export class FiscalCloseService {
         dias,
         venda: r2(venda),
         custo: temNota ? r2(custo) : null,
+        /** Soma das notas (antes dos abatimentos). */
+        custoNotas: temNota ? r2(custoNotas) : null,
+        abatimentos: r2(abatimentos),
+        ajustes: d.fiscalAdjustments.map(adjOut),
         margem: temNota ? r2(venda - custo) : null,
         margemPct: temNota && venda > 0 ? Math.round(((venda - custo) / venda) * 1000) / 10 : null,
         notas: d.fiscalInvoices.map((n) => ({
@@ -536,6 +542,20 @@ export class FiscalCloseService {
     });
     const keyM = monthKey(from);
     const valorFatura = notasMes.reduce((s, n) => s + num(n.valorTotal), 0);
+    // Abatimentos: descontados na fatura DESTE mês e ainda a abater (todos os meses).
+    const [abatidosMes, creditosPendentes] = await Promise.all([
+      this.prisma.fiscalCostAdjustment.findMany({
+        where: { organizationId: org, abatidoMes: keyM },
+        orderBy: { createdAt: 'asc' },
+        select: ADJ_LIST_SELECT,
+      }),
+      this.prisma.fiscalCostAdjustment.findMany({
+        where: { organizationId: org, abatidoMes: null },
+        orderBy: { createdAt: 'asc' },
+        select: ADJ_LIST_SELECT,
+      }),
+    ]);
+    const valorAbatidoMes = abatidosMes.reduce((s, a) => s + num(a.valor), 0);
     const doMesAnterior = notasMes.filter(
       (n) => n.tinyDocument?.data && monthKey(n.tinyDocument.data) < keyM,
     );
@@ -571,6 +591,11 @@ export class FiscalCloseService {
         // Mês de emissão (fatura da fábrica)
         notasMes: notasMes.length,
         valorNotasMes: r2(valorFatura),
+        valorAbatidoMes: r2(valorAbatidoMes),
+        /** Fatura da fábrica a pagar = notas emitidas no mês − abatimentos descontados nela. */
+        valorAPagarMes: r2(valorFatura - valorAbatidoMes),
+        creditosPendentes: creditosPendentes.length,
+        valorCreditosPendentes: r2(creditosPendentes.reduce((s, a) => s + num(a.valor), 0)),
         notasDePedidosAnteriores: doMesAnterior.length,
         valorNotasDePedidosAnteriores: r2(doMesAnterior.reduce((s, n) => s + num(n.valorTotal), 0)),
       },
@@ -595,6 +620,10 @@ export class FiscalCloseService {
         };
       }),
       notasDoMes: notasMes.map((n) => this.invoiceOut(n)),
+      creditos: {
+        abatidosNoMes: abatidosMes.map(adjListOut),
+        pendentes: creditosPendentes.map(adjListOut),
+      },
     };
   }
 
@@ -730,6 +759,63 @@ export class FiscalCloseService {
     return { ok: true };
   }
 
+  // ── Abatimentos de custo (concedidos pela fábrica) ───────────────────
+
+  /**
+   * Registra um abatimento no pedido: reduz o custo (margem). `abatidoMes`
+   * (AAAA-MM) = mês da fatura em que a fábrica já descontou; vazio = a abater.
+   * Ex.: { valor: 450, motivo: 'NF 20929 com produto diferente — crédito na próxima fatura' }
+   */
+  async addAdjustment(
+    org: string,
+    userId: string,
+    tinyDocumentId: string,
+    body: { valor?: number; motivo?: string; abatidoMes?: string | null },
+  ) {
+    const doc = await this.prisma.tinyDocument.findFirst({
+      where: { id: tinyDocumentId, organizationId: org, kind: 'PEDIDO' },
+      select: { id: true },
+    });
+    if (!doc) throw new NotFoundException('Pedido não encontrado');
+    const data = validateAdjustment(body, true);
+    const adj = await this.prisma.fiscalCostAdjustment.create({
+      data: {
+        organizationId: org,
+        tinyDocumentId,
+        valor: data.valor!,
+        motivo: data.motivo!,
+        abatidoMes: data.abatidoMes ?? null,
+        createdById: userId,
+      },
+      select: ORDER_ADJ_SELECT.select,
+    });
+    this.logger.log(`fechamento: abatimento org=${org} pedido=${tinyDocumentId} valor=${data.valor} por=${userId}`);
+    return adjOut(adj);
+  }
+
+  /** Altera valor/motivo ou marca em qual fatura (mês) foi abatido (null = a abater). */
+  async updateAdjustment(org: string, id: string, body: { valor?: number; motivo?: string; abatidoMes?: string | null }) {
+    const cur = await this.prisma.fiscalCostAdjustment.findFirst({ where: { id, organizationId: org }, select: { id: true } });
+    if (!cur) throw new NotFoundException('Abatimento não encontrado');
+    const data = validateAdjustment(body, false);
+    const adj = await this.prisma.fiscalCostAdjustment.update({
+      where: { id },
+      data: {
+        ...(data.valor !== undefined ? { valor: data.valor } : {}),
+        ...(data.motivo !== undefined ? { motivo: data.motivo } : {}),
+        ...(data.abatidoMes !== undefined ? { abatidoMes: data.abatidoMes } : {}),
+      },
+      select: ORDER_ADJ_SELECT.select,
+    });
+    return adjOut(adj);
+  }
+
+  async deleteAdjustment(org: string, id: string) {
+    const r = await this.prisma.fiscalCostAdjustment.deleteMany({ where: { id, organizationId: org } });
+    if (!r.count) throw new NotFoundException('Abatimento não encontrado');
+    return { ok: true };
+  }
+
   /** Busca de pedidos para o vínculo manual (número ou cliente). */
   async searchOrders(org: string, q: string) {
     const s = String(q ?? '').trim();
@@ -786,6 +872,7 @@ export class FiscalCloseService {
             fiscalReview: {
               select: { invoicingComplete: true, itensQtd: true, itensPedido: true, itensCheckedAt: true, itensValorRef: true },
             },
+            fiscalAdjustments: ORDER_ADJ_SELECT,
           },
         },
       },
@@ -807,6 +894,9 @@ export class FiscalCloseService {
     let conferencia: {
       venda: number;
       custo: number;
+      custoNotas: number;
+      abatimentos: number;
+      ajustes: ReturnType<typeof adjOut>[];
       margem: number;
       margemPct: number | null;
       nomeConfere: boolean | null;
@@ -828,10 +918,13 @@ export class FiscalCloseService {
       const venda = num(doc.valor);
       // Custo do pedido = TODAS as notas vinculadas a ele (pode haver mais de uma).
       const notas = doc.fiscalInvoices.length ? doc.fiscalInvoices : [];
-      const custo = notas.reduce((s, n) => s + num(n.valorTotal), 0);
+      const { custoNotas, abatimentos, custo } = orderCost(doc);
       conferencia = {
         venda: r2(venda),
         custo: r2(custo),
+        custoNotas: r2(custoNotas),
+        abatimentos: r2(abatimentos),
+        ajustes: doc.fiscalAdjustments.map(adjOut),
         margem: r2(venda - custo),
         margemPct: venda > 0 && notas.length ? Math.round(((venda - custo) / venda) * 1000) / 10 : null,
         nomeConfere: refs.length ? nameMatches(refs[0].nome, doc.clienteNome) : null,
@@ -975,6 +1068,7 @@ export class FiscalCloseService {
         integration: { select: { label: true } },
         fiscalReview: { select: { ...ORDER_REVIEW_SELECT, nota: true } },
         fiscalInvoices: ORDER_INVOICES_SELECT,
+        fiscalAdjustments: ORDER_ADJ_SELECT,
       },
     });
     const rows = [];
@@ -994,7 +1088,7 @@ export class FiscalCloseService {
         vendedor: d.vendedor,
         data: d.data,
         venda: r2(num(d.valor)),
-        custo: r2(d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0)),
+        custo: r2(orderCost(d).custo),
         notas: d.fiscalInvoices.map((n) => ({ id: n.id, numero: n.numero, emissao: n.emissao, valor: r2(num(n.valorTotal)) })),
         faturamento: fat,
         itensFaltando: faltando,
@@ -1167,4 +1261,68 @@ function parcialTexto(fat: Faturamento, faltando: Array<{ descricao: string | nu
     return `Falta: ${faltando.map((f) => `${f.quantidade.toLocaleString('pt-BR')}× ${f.descricao ?? 'item'}`).join(', ')}.`;
   }
   return `Faturamento parcial: ${fat.itensNotas.toLocaleString('pt-BR')} de ${fat.itensPedido?.toLocaleString('pt-BR')} itens nas notas.`;
+}
+
+// ── Abatimentos de custo ──
+
+const ORDER_ADJ_SELECT = {
+  select: { id: true, valor: true, motivo: true, abatidoMes: true, createdAt: true },
+  orderBy: { createdAt: 'asc' as const },
+};
+
+const ADJ_LIST_SELECT = {
+  ...ORDER_ADJ_SELECT.select,
+  tinyDocument: { select: { id: true, numero: true, clienteNome: true, data: true } },
+} as const;
+
+function adjOut(a: { id: string; valor: Prisma.Decimal; motivo: string; abatidoMes: string | null; createdAt: Date }) {
+  return { id: a.id, valor: r2(num(a.valor)), motivo: a.motivo, abatidoMes: a.abatidoMes, criadoEm: a.createdAt };
+}
+
+function adjListOut(a: {
+  id: string;
+  valor: Prisma.Decimal;
+  motivo: string;
+  abatidoMes: string | null;
+  createdAt: Date;
+  tinyDocument: { id: string; numero: string | null; clienteNome: string | null; data: Date | null };
+}) {
+  return {
+    ...adjOut(a),
+    pedido: { id: a.tinyDocument.id, numero: a.tinyDocument.numero, cliente: a.tinyDocument.clienteNome, data: a.tinyDocument.data },
+  };
+}
+
+/** Custo do pedido = notas vinculadas − abatimentos (mínimo 0). */
+function orderCost(d: {
+  fiscalInvoices: Array<{ valorTotal: Prisma.Decimal | null }>;
+  fiscalAdjustments?: Array<{ valor: Prisma.Decimal }>;
+}): { custoNotas: number; abatimentos: number; custo: number } {
+  const custoNotas = d.fiscalInvoices.reduce((s, n) => s + num(n.valorTotal), 0);
+  const abatimentos = (d.fiscalAdjustments ?? []).reduce((s, a) => s + num(a.valor), 0);
+  return { custoNotas, abatimentos, custo: Math.max(0, custoNotas - abatimentos) };
+}
+
+/** Valida o corpo de um abatimento. `full` = criação (valor e motivo obrigatórios). */
+function validateAdjustment(
+  body: { valor?: unknown; motivo?: unknown; abatidoMes?: unknown },
+  full: boolean,
+): { valor?: number; motivo?: string; abatidoMes?: string | null } {
+  const out: { valor?: number; motivo?: string; abatidoMes?: string | null } = {};
+  if (body.valor !== undefined || full) {
+    const v = Number(body.valor);
+    if (!Number.isFinite(v) || v <= 0 || v > 1_000_000) throw new BadRequestException('Informe o valor do abatimento (maior que zero)');
+    out.valor = Math.round(v * 100) / 100;
+  }
+  if (body.motivo !== undefined || full) {
+    const m = String(body.motivo ?? '').trim();
+    if (m.length < 3) throw new BadRequestException('Descreva o motivo do abatimento');
+    out.motivo = m.slice(0, 1000);
+  }
+  if (body.abatidoMes !== undefined) {
+    if (body.abatidoMes === null || body.abatidoMes === '') out.abatidoMes = null;
+    else if (typeof body.abatidoMes === 'string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(body.abatidoMes)) out.abatidoMes = body.abatidoMes;
+    else throw new BadRequestException('Mês do abatimento inválido (use AAAA-MM)');
+  }
+  return out;
 }

@@ -2253,15 +2253,17 @@ model TinyDocument {
   createdAt       DateTime  @default(now()) @map("created_at")
   updatedAt       DateTime  @updatedAt @map("updated_at")
 
-  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  integration    TinyIntegration    @relation(fields: [integrationId], references: [id], onDelete: Restrict)
-  contact        Contact?           @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  capiEvents     MetaCapiEvent[]
-  receipts       TinyReceipt[]
+  organization      Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  integration       TinyIntegration        @relation(fields: [integrationId], references: [id], onDelete: Restrict)
+  contact           Contact?               @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  capiEvents        MetaCapiEvent[]
+  receipts          TinyReceipt[]
   /// Notas fiscais do fornecedor (fábrica) vinculadas a este pedido (Fechamento de faturas).
-  fiscalInvoices FiscalInvoice[]
+  fiscalInvoices    FiscalInvoice[]
   /// Validação do admin para "pedido sem nota" (ex.: não precisa de NF da fábrica).
-  fiscalReview   FiscalOrderReview?
+  fiscalReview      FiscalOrderReview?
+  /// Abatimentos de custo concedidos pela fábrica (Fechamento de faturas).
+  fiscalAdjustments FiscalCostAdjustment[]
 
   /// O id do Tiny só é único DENTRO de uma conta (duas empresas podem ter o pedido 123).
   @@unique([integrationId, kind, tinyId], name: "uq_tinydoc_integ_kind_tinyid")
@@ -2952,4 +2954,29 @@ model FiscalCloseConfig {
   updatedAt      DateTime @updatedAt @map("updated_at")
 
   @@map("fiscal_close_configs")
+}
+
+/// Abatimento de custo de um pedido concedido pela fábrica (ex.: nota com
+/// produto diferente do pedido; a diferença é descontada em faturas futuras).
+/// Reduz o custo do pedido (margem). Quando `abatidoMes` é preenchido, reduz o
+/// valor a pagar da fatura da fábrica daquele mês.
+model FiscalCostAdjustment {
+  id             String   @id @default(cuid())
+  organizationId String   @map("organization_id")
+  tinyDocumentId String   @map("tiny_document_id")
+  /// Valor do abatimento (R$, positivo = reduz o custo).
+  valor          Decimal  @db.Decimal(14, 2)
+  motivo         String   @db.Text
+  /// Mês (AAAA-MM) da fatura em que a fábrica descontou; null = ainda a abater.
+  abatidoMes     String?  @map("abatido_mes")
+  createdById    String?  @map("created_by_id")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  tinyDocument TinyDocument @relation(fields: [tinyDocumentId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId], name: "idx_fiscal_adj_org")
+  @@index([tinyDocumentId], name: "idx_fiscal_adj_doc")
+  @@index([organizationId, abatidoMes], name: "idx_fiscal_adj_org_mes")
+  @@map("fiscal_cost_adjustments")
 }

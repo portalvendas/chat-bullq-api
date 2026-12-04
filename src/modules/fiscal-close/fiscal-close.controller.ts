@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
@@ -118,6 +119,33 @@ export class FiscalCloseController {
       throw new BadRequestException('invoicingComplete deve ser true, false ou null');
     }
     return this.service.reviewOrder(org, userId, tinyDocumentId, { noInvoiceNeeded, nota, invoicingComplete });
+  }
+
+  @Post('orders/:tinyDocumentId/adjustments')
+  @ApiOperation({ summary: 'Abatimento de custo concedido pela fábrica (reduz o custo/margem do pedido). abatidoMes = AAAA-MM da fatura em que foi descontado' })
+  addAdjustment(
+    @CurrentOrg('id') org: string,
+    @CurrentUser('id') userId: string,
+    @Param('tinyDocumentId') tinyDocumentId: string,
+    @Body() body: { valor?: number; motivo?: string; abatidoMes?: string | null },
+  ) {
+    return this.service.addAdjustment(org, userId, tinyDocumentId, body ?? {});
+  }
+
+  @Patch('adjustments/:id')
+  @ApiOperation({ summary: 'Altera um abatimento ou marca em qual fatura (mês) foi descontado (abatidoMes null = a abater)' })
+  updateAdjustment(
+    @CurrentOrg('id') org: string,
+    @Param('id') id: string,
+    @Body() body: { valor?: number; motivo?: string; abatidoMes?: string | null },
+  ) {
+    return this.service.updateAdjustment(org, id, body ?? {});
+  }
+
+  @Delete('adjustments/:id')
+  @ApiOperation({ summary: 'Remove um abatimento' })
+  deleteAdjustment(@CurrentOrg('id') org: string, @Param('id') id: string) {
+    return this.service.deleteAdjustment(org, id);
   }
 
   @Get('orders/search')

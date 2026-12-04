@@ -28,6 +28,7 @@ export class NotificationsRepository {
   /** Tipos que pedem AÇÃO — ficam fixos no topo do sino enquanto não lidos. */
   static readonly ACTIONABLE: NotificationType[] = [
     'LEAD_WAITING',
+    'LEAD_CALLBACK',
     'SLA_BREACH',
     'SLA_WARNING',
     'CARD_INACTIVE',
@@ -66,7 +67,7 @@ export class NotificationsRepository {
    * como lidos ao detectar o contato/vínculo/fechamento) — "Marcar todas" não
    * os toca.
    */
-  static readonly STICKY_KINDS = ['lead_no_contact', 'card_no_contact'];
+  static readonly STICKY_KINDS = ['lead_no_contact', 'card_no_contact', 'lead_callback'];
 
   async markAllRead(userId: string, orgId: string) {
     const count = await this.prisma.$executeRaw`

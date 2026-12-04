@@ -42,6 +42,7 @@ import { LeadDistributionModule } from './modules/lead-distribution/lead-distrib
 import { CommercialRoutineModule } from './modules/commercial-routine/commercial-routine.module';
 import { ProductivityModule } from './modules/productivity/productivity.module';
 import { LeadWaitingModule } from './modules/lead-waiting/lead-waiting.module';
+import { LeadCallbacksModule } from './modules/lead-callbacks/lead-callbacks.module';
 import { BroadcastModule } from './modules/broadcast/broadcast.module';
 import { LeadEnrichmentModule } from './modules/lead-enrichment/lead-enrichment.module';
 import { PlatformAdminModule } from './modules/platform-admin/platform-admin.module';
@@ -108,6 +109,7 @@ import redisConfig from './config/redis.config';
     CommercialRoutineModule,
     ProductivityModule,
     LeadWaitingModule,
+    LeadCallbacksModule,
     BroadcastModule,
     LeadEnrichmentModule,
     PlatformAdminModule,

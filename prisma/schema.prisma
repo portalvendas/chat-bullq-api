@@ -101,6 +101,7 @@ enum NotificationType {
   AI_TOOL_FAILURE
   CARD_INACTIVE
   LEAD_WAITING
+  LEAD_CALLBACK
 }
 
 // ─── Core: Auth + Multi-tenancy ──────────────────
@@ -140,6 +141,7 @@ model User {
   platformAuditLogs     PlatformAuditLog[]
   passwordResets        PasswordResetToken[]
   quickReplies          QuickReply[]         @relation("UserQuickReplies")
+  callbacksAssigned     LeadCallback[]       @relation("CallbackAssignee")
 
   @@map("users")
 }
@@ -688,6 +690,7 @@ model Contact {
   tags                ContactTag[]
   aiMemories          AiAgentMemory[]
   cards               Card[]               @relation("CardContact")
+  callbacks           LeadCallback[]
   tinyDocuments       TinyDocument[]
   broadcastRecipients BroadcastRecipient[]
 
@@ -782,6 +785,7 @@ model Conversation {
   messages         Message[]
   tags             ConversationTag[]
   internalNotes    InternalNote[]
+  callbacks        LeadCallback[]
   auditLogs        ConversationAuditLog[]
   rating           ConversationRating?
   aiRuns           AiAgentRun[]
@@ -1744,6 +1748,7 @@ model Card {
   conversation           Conversation?           @relation("CardConversation", fields: [conversationId], references: [id], onDelete: SetNull)
   assignedTo             User?                   @relation("CardAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
   funnelAuditSuggestions FunnelAuditSuggestion[]
+  callbacks              LeadCallback[]
 
   @@index([pipelineId, stageId, order])
   @@index([organizationId, status])
@@ -2979,4 +2984,43 @@ model FiscalCostAdjustment {
   @@index([tinyDocumentId], name: "idx_fiscal_adj_doc")
   @@index([organizationId, abatidoMes], name: "idx_fiscal_adj_org_mes")
   @@map("fiscal_cost_adjustments")
+}
+
+/// Rechamada agendada de um lead: o vendedor marca data/hora para voltar a
+/// falar com o cliente e é avisado (sino fixo + push) na hora. Ligada à
+/// conversa e/ou ao card do funil (e ao contato).
+model LeadCallback {
+  id              String    @id @default(cuid())
+  organizationId  String    @map("organization_id")
+  contactId       String?   @map("contact_id")
+  conversationId  String?   @map("conversation_id")
+  cardId          String?   @map("card_id")
+  /// Vendedor avisado na hora (padrão: quem agendou).
+  assignedToId    String?   @map("assigned_to_id")
+  createdById     String?   @map("created_by_id")
+  scheduledAt     DateTime  @map("scheduled_at")
+  note            String?   @db.Text
+  /// PENDING | DONE | CANCELED
+  status          String    @default("PENDING")
+  /// Aviso ao vendedor já enviado (na hora agendada).
+  notifiedAt      DateTime? @map("notified_at")
+  /// Aviso ao admin (atrasada há 1h+ sem conclusão).
+  adminNotifiedAt DateTime? @map("admin_notified_at")
+  doneAt          DateTime? @map("done_at")
+  doneById        String?   @map("done_by_id")
+  /// manual | mensagem (vendedor falou com o lead depois do horário)
+  doneHow         String?   @map("done_how")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  contact      Contact?      @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  card         Card?         @relation(fields: [cardId], references: [id], onDelete: SetNull)
+  assignedTo   User?         @relation("CallbackAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, status, scheduledAt], name: "idx_callback_org_status_time")
+  @@index([assignedToId, status, scheduledAt], name: "idx_callback_user_status_time")
+  @@index([conversationId], name: "idx_callback_conv")
+  @@index([cardId], name: "idx_callback_card")
+  @@map("lead_callbacks")
 }

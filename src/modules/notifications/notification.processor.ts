@@ -2,12 +2,16 @@ import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
 import { RealtimeGateway } from '../realtime/realtime.gateway';
+import { PushService } from './push.service';
 
 @Processor('notifications', { concurrency: 10 })
 export class NotificationProcessor extends WorkerHost {
   private readonly logger = new Logger(NotificationProcessor.name);
 
-  constructor(private readonly realtimeGateway: RealtimeGateway) {
+  constructor(
+    private readonly realtimeGateway: RealtimeGateway,
+    private readonly push: PushService,
+  ) {
     super();
   }
 
@@ -30,6 +34,20 @@ export class NotificationProcessor extends WorkerHost {
 
     this.logger.log(`Notification delivered via WS: ${notificationId} to user:${recipientId}`);
 
-    return { delivered: true, channels: ['in-app'] };
+    // Push do navegador/celular (aba fechada) — só para avisos marcados com
+    // data.push (ex.: rechamada na hora). Nunca falha a entrega no sino.
+    let pushed = 0;
+    if (data?.push && !silent) {
+      pushed = await this.push
+        .sendToUser(recipientId, {
+          title,
+          body,
+          url: typeof data.url === 'string' ? data.url : undefined,
+          tag: typeof data.collapseKey === 'string' ? data.collapseKey : notificationId,
+        })
+        .catch(() => 0);
+    }
+
+    return { delivered: true, channels: pushed ? ['in-app', 'push'] : ['in-app'] };
   }
 }

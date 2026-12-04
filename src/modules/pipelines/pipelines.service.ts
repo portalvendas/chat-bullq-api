@@ -240,6 +240,17 @@ export class PipelinesService {
     // FONTE DO LEAD (origem/tráfego) por card — mesma leadChannel() do filtro
     // por canal de Pedidos & Orçamentos: source do card + tracking (card vence
     // o contato) + tipo do canal da conversa. O frontend filtra por ela.
+    // Próxima rechamada pendente por card (selo "Rechamada" na capa).
+    const nextCallback = new Map<string, Date>();
+    if (cards.length) {
+      const cbs = await this.prisma.leadCallback.findMany({
+        where: { organizationId, status: 'PENDING', cardId: { in: cards.map((c) => c.id) } },
+        orderBy: { scheduledAt: 'asc' },
+        select: { cardId: true, scheduledAt: true },
+      });
+      for (const cb of cbs) if (cb.cardId && !nextCallback.has(cb.cardId)) nextCallback.set(cb.cardId, cb.scheduledAt);
+    }
+
     const withSource = cards.map((c) => {
       const { contact, ...rest } = c;
       const { metadata: contactMeta, ...contactOut } = contact ?? ({} as any);
@@ -255,6 +266,7 @@ export class PipelinesService {
         ...rest,
         contact: contact ? contactOut : null,
         leadSource: leadChannel(km.source ?? null, tracking, chan ? String(chan) : null),
+        nextCallbackAt: nextCallback.get(c.id) ?? null,
       };
     });
 

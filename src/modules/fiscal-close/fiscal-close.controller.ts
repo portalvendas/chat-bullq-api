@@ -21,6 +21,7 @@ import { OrgRole } from '@prisma/client';
 import { JwtAuthGuard, OrgGuard, RolesGuard } from '../../common/guards';
 import { CurrentOrg, CurrentUser, Roles } from '../../common/decorators';
 import { FiscalCloseService } from './fiscal-close.service';
+import { FiscalPeriodService } from './fiscal-period.service';
 
 /** ZIP de XMLs: até 30 MB (um mês de notas cabe com folga). */
 const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
@@ -36,7 +37,40 @@ const MAX_UPLOAD_BYTES = 30 * 1024 * 1024;
 @Roles(OrgRole.OWNER)
 @Controller('fiscal-close')
 export class FiscalCloseController {
-  constructor(private readonly service: FiscalCloseService) {}
+  constructor(
+    private readonly service: FiscalCloseService,
+    private readonly period: FiscalPeriodService,
+  ) {}
+
+  // ── Fechamento do período (mês do pedido) ──────────────────────────
+
+  @Get('period')
+  @ApiOperation({ summary: 'Fechamento do mês (?month=AAAA-MM): números ao vivo, custos salvos, sugestão de vendedores, resultado e — se fechado — a foto' })
+  getPeriod(@CurrentOrg('id') org: string, @Query('month') month: string) {
+    return this.period.get(org, month);
+  }
+
+  @Put('period')
+  @ApiOperation({ summary: 'Salva o rascunho dos custos do mês: { month, custos: { trafego:{meta,google,outros}, imposto, vendedores:[{vendedor,comissao,salario}], outros:[{descricao,valor}], observacao } }' })
+  savePeriod(@CurrentOrg('id') org: string, @Body() body: { month: string; custos: unknown }) {
+    return this.period.save(org, body?.month, body?.custos);
+  }
+
+  @Post('period/close')
+  @ApiOperation({ summary: 'Fecha o mês: salva custos, congela os números e trava alterações. Com pendências exige aceitarPendencias=true' })
+  closePeriod(
+    @CurrentOrg('id') org: string,
+    @CurrentUser('id') userId: string,
+    @Body() body: { month: string; custos?: unknown; aceitarPendencias?: boolean },
+  ) {
+    return this.period.close(org, userId, body?.month, body?.custos, body?.aceitarPendencias === true);
+  }
+
+  @Post('period/reopen')
+  @ApiOperation({ summary: 'Reabre o mês fechado para edição (só o dono)' })
+  reopenPeriod(@CurrentOrg('id') org: string, @CurrentUser('id') userId: string, @Body('month') month: string) {
+    return this.period.reopen(org, userId, month);
+  }
 
   @Post('upload')
   @UseInterceptors(FileInterceptor('file', { limits: { fileSize: MAX_UPLOAD_BYTES } }))

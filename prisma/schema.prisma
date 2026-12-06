@@ -3024,3 +3024,30 @@ model LeadCallback {
   @@index([cardId], name: "idx_callback_card")
   @@map("lead_callbacks")
 }
+
+/// Fechamento do PERÍODO (mês do pedido): custos do mês informados pelo dono
+/// (tráfego por plataforma, imposto apurado, vendedores, outros) + resultado.
+/// Ao fechar (CLOSED) guarda a foto dos números (snapshot) e TRAVA alterações
+/// nos pedidos/notas/abatimentos do mês até o dono reabrir para edição.
+model FiscalPeriodClose {
+  id             String    @id @default(cuid())
+  organizationId String    @map("organization_id")
+  /// Mês do pedido, AAAA-MM.
+  month          String
+  /// OPEN (rascunho) | CLOSED
+  status         String    @default("OPEN")
+  /// Custos informados: { trafego: {meta, google, outros}, imposto, vendedores: [{vendedor, comissao, salario}], outros: [{descricao, valor}], observacao }
+  custos         Json      @default("{}")
+  /// Foto dos números no fechamento (base, custos, resultado, pendências).
+  snapshot       Json?
+  closedAt       DateTime? @map("closed_at")
+  closedById     String?   @map("closed_by_id")
+  reopenedAt     DateTime? @map("reopened_at")
+  reopenedById   String?   @map("reopened_by_id")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@unique([organizationId, month], name: "uq_fiscal_period_org_month")
+  @@index([organizationId, status], name: "idx_fiscal_period_org_status")
+  @@map("fiscal_period_closes")
+}

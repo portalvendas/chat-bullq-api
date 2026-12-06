@@ -13,7 +13,7 @@ export const TENANT_MODELS: ReadonlySet<string> = new Set([
   'OutboxEvent', 'Automation', 'AutomationRun', 'WhatsappTemplate', 'LeadAdsPage',
   'TinyIntegration', 'TinyDocument', 'MetaCapiConfig', 'MetaCapiEvent',
   'MetaCapiLeadEvent', 'UserActivityMinute', 'CardEvent', 'LeadRotationCounter', 'FunnelAuditFinding', 'FunnelAuditConfig', 'CommissionPlan', 'CommissionGoal',
-  'FiscalInvoice', 'FiscalOrderReview', 'FiscalCostAdjustment', 'LeadCallback',
+  'FiscalInvoice', 'FiscalOrderReview', 'FiscalCostAdjustment', 'FiscalPeriodClose', 'LeadCallback',
 ]);
 
 /** Ações Prisma que operam em CONJUNTOS de linhas e, portanto, DEVEM filtrar

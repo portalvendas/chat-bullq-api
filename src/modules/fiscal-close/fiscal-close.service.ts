@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger, NotFoundException } from '@nes
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { TinyService } from '../tiny-erp/tiny.service';
+import { PeriodLockService, mesLabel } from './period-lock.service';
 import { faturamento, somaQuantidades, type Faturamento } from './invoicing-status.util';
 import { conferirItens, type ConferenciaItens, type NotaItem, type PedidoItem } from './item-match.util';
 import { sugerir, type Sugestao, type SugestaoCandidato, type SugestaoNota } from './suggest.util';
@@ -66,7 +67,24 @@ export class FiscalCloseService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly tiny: TinyService,
+    private readonly lock: PeriodLockService,
   ) {}
+
+  /**
+   * Vínculo automático respeitando o mês fechado: nota que cita pedido de mês
+   * FECHADO fica sem vínculo, com aviso (a foto do fechamento não muda sozinha).
+   */
+  private async matchOpen(org: string, refs: OrderRef[], statusSefaz: string | null): Promise<MatchResult> {
+    const m = await this.match(org, refs, statusSefaz);
+    if (!m.tinyDocumentId) return m;
+    const closed = await this.lock.closedMonthOfOrder(org, m.tinyDocumentId);
+    if (!closed) return m;
+    return {
+      tinyDocumentId: null,
+      status: 'sem_vinculo',
+      alerta: `A nota cita um pedido de ${mesLabel(closed)}, mês já fechado. Para vincular, reabra o fechamento desse mês.`,
+    };
+  }
 
   // ── Itens do pedido (faturamento parcial) ────────────────────────────
 
@@ -249,7 +267,7 @@ export class FiscalCloseService {
       await this.prisma.fiscalInvoice.update({ where: { id: existing!.id }, data });
       return { created: false, status: existing!.status as InvoiceStatus };
     }
-    const m = await this.match(org, nfe.refs, nfe.statusSefaz);
+    const m = await this.matchOpen(org, nfe.refs, nfe.statusSefaz);
     const matchData = {
       status: m.status,
       alerta: m.alerta,
@@ -359,7 +377,7 @@ export class FiscalCloseService {
     for (const p of pend) {
       const refs = (Array.isArray(p.refs) ? p.refs : []) as unknown as OrderRef[];
       if (!refs.length) continue;
-      const m = await this.match(org, refs, p.statusSefaz);
+      const m = await this.matchOpen(org, refs, p.statusSefaz);
       if (!m.tinyDocumentId) continue;
       await this.prisma.fiscalInvoice.update({
         where: { id: p.id },
@@ -560,8 +578,14 @@ export class FiscalCloseService {
       (n) => n.tinyDocument?.data && monthKey(n.tinyDocument.data) < keyM,
     );
 
+    const periodoRow = await this.prisma.fiscalPeriodClose.findUnique({
+      where: { uq_fiscal_period_org_month: { organizationId: org, month: monthKey(from) } },
+      select: { status: true, closedAt: true },
+    });
     return {
       month: monthKey(from),
+      /** Fechamento do período deste mês: CLOSED = travado para alterações. */
+      periodo: { status: (periodoRow?.status ?? 'OPEN') as 'OPEN' | 'CLOSED', closedAt: periodoRow?.closedAt ?? null },
       config: { startDate: cfg.startDate, staleDays: cfg.staleDays },
       relinked,
       fechamento,
@@ -661,7 +685,10 @@ export class FiscalCloseService {
 
   /** Vincula (ou desvincula, com null) uma nota a um pedido — decisão manual. */
   async linkInvoice(org: string, userId: string, id: string, body: { tinyDocumentId?: string | null; nota?: string | null }) {
-    const inv = await this.prisma.fiscalInvoice.findFirst({ where: { id, organizationId: org }, select: { id: true } });
+    const inv = await this.prisma.fiscalInvoice.findFirst({
+      where: { id, organizationId: org },
+      select: { id: true, tinyDocumentId: true },
+    });
     if (!inv) throw new NotFoundException('Nota não encontrada');
     let docId: string | null = null;
     if (body.tinyDocumentId) {
@@ -672,6 +699,8 @@ export class FiscalCloseService {
       if (!doc) throw new BadRequestException('Pedido não encontrado');
       docId = doc.id;
     }
+    // Tirar de um pedido de mês fechado ou pôr num deles altera o resultado congelado.
+    await this.lock.assertOpen(org, [inv.tinyDocumentId, docId]);
     await this.prisma.fiscalInvoice.update({
       where: { id },
       data: {
@@ -703,6 +732,7 @@ export class FiscalCloseService {
       select: { id: true, tinyDocumentId: true, refs: true, statusSefaz: true },
     });
     if (!inv) throw new NotFoundException('Nota não encontrada');
+    await this.lock.assertOpen(org, [inv.tinyDocumentId]);
     const nota = body.nota !== undefined ? { nota: body.nota?.trim() || null } : {};
     const who = { validatedById: userId, validatedAt: new Date() };
     if (body.acao === 'confirmar') {
@@ -712,7 +742,7 @@ export class FiscalCloseService {
       await this.prisma.fiscalInvoice.update({ where: { id }, data: { status: 'ignorada', tinyDocumentId: null, ...nota, ...who } });
     } else if (body.acao === 'reabrir') {
       const refs = (Array.isArray(inv.refs) ? inv.refs : []) as unknown as OrderRef[];
-      const m = await this.match(org, refs, inv.statusSefaz);
+      const m = await this.matchOpen(org, refs, inv.statusSefaz);
       await this.prisma.fiscalInvoice.update({
         where: { id },
         data: {
@@ -743,6 +773,10 @@ export class FiscalCloseService {
       select: { id: true },
     });
     if (!doc) throw new NotFoundException('Pedido não encontrado');
+    // Observação é livre; o que muda o custo/pendência do mês respeita a trava.
+    if (body.noInvoiceNeeded !== undefined || body.invoicingComplete !== undefined) {
+      await this.lock.assertOpen(org, [doc.id]);
+    }
     const data = {
       ...(body.noInvoiceNeeded !== undefined ? { noInvoiceNeeded: !!body.noInvoiceNeeded } : {}),
       ...(body.nota !== undefined ? { nota: body.nota?.trim() || null } : {}),
@@ -777,6 +811,7 @@ export class FiscalCloseService {
       select: { id: true },
     });
     if (!doc) throw new NotFoundException('Pedido não encontrado');
+    await this.lock.assertOpen(org, [doc.id]);
     const data = validateAdjustment(body, true);
     const adj = await this.prisma.fiscalCostAdjustment.create({
       data: {
@@ -795,9 +830,14 @@ export class FiscalCloseService {
 
   /** Altera valor/motivo ou marca em qual fatura (mês) foi abatido (null = a abater). */
   async updateAdjustment(org: string, id: string, body: { valor?: number; motivo?: string; abatidoMes?: string | null }) {
-    const cur = await this.prisma.fiscalCostAdjustment.findFirst({ where: { id, organizationId: org }, select: { id: true } });
+    const cur = await this.prisma.fiscalCostAdjustment.findFirst({
+      where: { id, organizationId: org },
+      select: { id: true, tinyDocumentId: true },
+    });
     if (!cur) throw new NotFoundException('Abatimento não encontrado');
     const data = validateAdjustment(body, false);
+    // Marcar em qual fatura foi descontado é livre; valor/motivo mudam o custo do mês.
+    if (data.valor !== undefined || data.motivo !== undefined) await this.lock.assertOpen(org, [cur.tinyDocumentId]);
     const adj = await this.prisma.fiscalCostAdjustment.update({
       where: { id },
       data: {
@@ -811,6 +851,12 @@ export class FiscalCloseService {
   }
 
   async deleteAdjustment(org: string, id: string) {
+    const cur = await this.prisma.fiscalCostAdjustment.findFirst({
+      where: { id, organizationId: org },
+      select: { tinyDocumentId: true },
+    });
+    if (!cur) throw new NotFoundException('Abatimento não encontrado');
+    await this.lock.assertOpen(org, [cur.tinyDocumentId]);
     const r = await this.prisma.fiscalCostAdjustment.deleteMany({ where: { id, organizationId: org } });
     if (!r.count) throw new NotFoundException('Abatimento não encontrado');
     return { ok: true };
@@ -1143,14 +1189,14 @@ export class FiscalCloseService {
 // ── auxiliares ────────────────────────────────────────────────────────────
 
 /** Pedido de venda direta (mesma regra de Pedidos & Orçamentos e Comissões). */
-const VENDA_DIRETA = {
+export const VENDA_DIRETA = {
   kind: 'PEDIDO',
   isMarketplace: false,
   natureza: { contains: 'venda', mode: 'insensitive' as const },
   situacao: { notIn: EXCLUIDOS },
 };
 
-const DOC_SELECT = {
+export const DOC_SELECT = {
   id: true,
   numero: true,
   clienteNome: true,
@@ -1176,7 +1222,7 @@ const INVOICE_LIST_SELECT = {
   tinyDocumentId: true,
 } as const;
 
-function monthKey(d: Date): string {
+export function monthKey(d: Date): string {
   const s = d.toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' }); // AAAA-MM-DD
   return s.slice(0, 7);
 }
@@ -1192,7 +1238,7 @@ export function monthRange(month?: string): { from: Date; to: Date } {
 
 // ── Faturamento do pedido (compartilhado por mês, fila de parciais e sugestões) ──
 
-const ORDER_REVIEW_SELECT = {
+export const ORDER_REVIEW_SELECT = {
   noInvoiceNeeded: true,
   nota: true,
   invoicingComplete: true,
@@ -1200,7 +1246,7 @@ const ORDER_REVIEW_SELECT = {
   itensPedido: true,
 } as const;
 
-const ORDER_INVOICES_SELECT = {
+export const ORDER_INVOICES_SELECT = {
   where: { status: { in: ['vinculada', 'divergente'] } },
   select: { id: true, numero: true, emissao: true, valorTotal: true, status: true, itens: true },
   orderBy: { emissao: 'asc' as const },
@@ -1232,7 +1278,7 @@ function notasItens(notas: Array<{ numero: string | null; itens: unknown }>): No
  * Faturamento de um pedido: completo/parcial (total de itens ou decisão
  * manual) + o que falta item a item, quando a conferência é confiável.
  */
-function orderInvoicing(d: {
+export function orderInvoicing(d: {
   fiscalInvoices: Array<{ numero: string | null; itens: unknown }>;
   fiscalReview?: { invoicingComplete: boolean | null; itensQtd: Prisma.Decimal | null; itensPedido: unknown } | null;
 }): { fat: Faturamento | null; faltando: Array<{ descricao: string | null; quantidade: number }> | null } {
@@ -1265,7 +1311,7 @@ function parcialTexto(fat: Faturamento, faltando: Array<{ descricao: string | nu
 
 // ── Abatimentos de custo ──
 
-const ORDER_ADJ_SELECT = {
+export const ORDER_ADJ_SELECT = {
   select: { id: true, valor: true, motivo: true, abatidoMes: true, createdAt: true },
   orderBy: { createdAt: 'asc' as const },
 };
@@ -1294,7 +1340,7 @@ function adjListOut(a: {
 }
 
 /** Custo do pedido = notas vinculadas − abatimentos (mínimo 0). */
-function orderCost(d: {
+export function orderCost(d: {
   fiscalInvoices: Array<{ valorTotal: Prisma.Decimal | null }>;
   fiscalAdjustments?: Array<{ valor: Prisma.Decimal }>;
 }): { custoNotas: number; abatimentos: number; custo: number } {

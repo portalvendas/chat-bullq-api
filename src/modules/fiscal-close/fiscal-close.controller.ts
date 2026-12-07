@@ -66,6 +66,12 @@ export class FiscalCloseController {
     return this.period.close(org, userId, body?.month, body?.custos, body?.aceitarPendencias === true);
   }
 
+  @Post('period/refresh-freight')
+  @ApiOperation({ summary: 'Apura no Tiny o frete dos pedidos do mês ainda não lidos (até 120 por vez)' })
+  refreshPeriodFreight(@CurrentOrg('id') org: string, @Body('month') month: string) {
+    return this.period.refreshFreight(org, month);
+  }
+
   @Post('period/reopen')
   @ApiOperation({ summary: 'Reabre o mês fechado para edição (só o dono)' })
   reopenPeriod(@CurrentOrg('id') org: string, @CurrentUser('id') userId: string, @Body('month') month: string) {

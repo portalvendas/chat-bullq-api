@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CommissionsService } from '../commissions/commissions.service';
+import { TinyService } from '../tiny-erp/tiny.service';
 import {
   DOC_SELECT,
   ORDER_ADJ_SELECT,
@@ -12,7 +13,18 @@ import {
   orderCost,
   orderInvoicing,
 } from './fiscal-close.service';
-import { computeResultado, emptyCustos, sanitizeCustos, type PeriodBase, type PeriodCustos } from './period-result.util';
+import {
+  computeResultado,
+  emptyCustos,
+  formaKey,
+  hasTaxas,
+  sanitizeCustos,
+  sanitizeTaxas,
+  type PeriodBase,
+  type PeriodCustos,
+  type PeriodTaxas,
+} from './period-result.util';
+import { comprovanteStatus } from '../tiny-erp/receipt-status.util';
 import { mesLabel } from './period-lock.service';
 
 const DAY = 86_400_000;
@@ -41,7 +53,26 @@ export class FiscalPeriodService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly commissions: CommissionsService,
+    private readonly tiny: TinyService,
   ) {}
+
+  /**
+   * Apura no Tiny o frete dos pedidos do mês que ainda não foram lidos (até 120
+   * por vez — o Tiny limita requisições). Mesma rotina da tela Comissões.
+   * Recusado com o mês fechado (a foto não muda).
+   */
+  async refreshFreight(org: string, monthRaw: string) {
+    const month = assertMonth(monthRaw);
+    const cur = await this.prisma.fiscalPeriodClose.findUnique({
+      where: { uq_fiscal_period_org_month: { organizationId: org, month } },
+      select: { status: true },
+    });
+    if (cur?.status === 'CLOSED') throw new BadRequestException(`O fechamento de ${mesLabel(month)} está fechado. Reabra para apurar fretes.`);
+    const { from, to } = monthRange(month);
+    const r = await this.tiny.enrichFreight(org, { limit: 120, from, to });
+    this.logger.log(`fechamento período: frete apurado org=${org} mes=${month} lidos=${r.checked} falhas=${r.failed}`);
+    return { apuracao: r, periodo: await this.get(org, month) };
+  }
 
   // ── Consulta ────────────────────────────────────────────────────────
 
@@ -61,8 +92,17 @@ export class FiscalPeriodService {
         return [] as PeriodCustos['vendedores'];
       }),
     ]);
-    const custos = row ? this.readCustos(row.custos) : null;
+    let custos = row ? this.readCustos(row.custos) : null;
     const closed = row?.status === 'CLOSED';
+    // Taxas em branco neste mês → herda as do último mês que tem (a maquininha raramente muda).
+    let taxasHerdadasDe: string | null = null;
+    if (!closed && !hasTaxas(custos?.taxas)) {
+      const prev = await this.taxasAnteriores(org, month);
+      if (prev) {
+        taxasHerdadasDe = prev.month;
+        custos = { ...(custos ?? { ...emptyCustos(), vendedores: sugestao.map((v) => ({ ...v })) }), taxas: prev.taxas };
+      }
+    }
     // Notas que chegaram para pedidos do mês DEPOIS do fechamento (não entram na foto).
     const notasDepois =
       closed && row?.closedAt
@@ -82,6 +122,8 @@ export class FiscalPeriodService {
       sugestaoVendedores: sugestao,
       base: base.base,
       pendencias: base.pendencias,
+      pagamentos: base.pagamentos,
+      taxasHerdadasDe,
       resultado: computeResultado(base.base, custos ?? { ...emptyCustos(), vendedores: sugestao }),
       snapshot: closed ? (row!.snapshot as any) : null,
       closedAt: row?.closedAt ?? null,
@@ -200,6 +242,25 @@ export class FiscalPeriodService {
     }
   }
 
+  /** Taxas do último mês anterior que as tem cadastradas. */
+  private async taxasAnteriores(org: string, month: string): Promise<{ month: string; taxas: PeriodTaxas } | null> {
+    const rows = await this.prisma.fiscalPeriodClose.findMany({
+      where: { organizationId: org, month: { lt: month } },
+      orderBy: { month: 'desc' },
+      take: 24,
+      select: { month: true, custos: true },
+    });
+    for (const r of rows) {
+      try {
+        const t = sanitizeTaxas((r.custos as any)?.taxas);
+        if (hasTaxas(t)) return { month: r.month, taxas: t };
+      } catch {
+        /* taxas inválidas salvas — ignora esse mês */
+      }
+    }
+    return null;
+  }
+
   /** Comissão do mês por vendedor (tela Comissões) — salário começa em 0. */
   private async vendedoresSugeridos(org: string, month: string): Promise<PeriodCustos['vendedores']> {
     const rep = await this.commissions.report(org, month);
@@ -211,6 +272,20 @@ export class FiscalPeriodService {
   /** Números do mês ao vivo + pendências que impedem um fechamento "limpo". */
   private async base(org: string, month: string): Promise<{
     base: PeriodBase;
+    pagamentos: {
+      porForma: Array<{ forma: string; valor: number; pedidos: number }>;
+      semComprovante: { pedidos: number; valor: number };
+      pedidos: Array<{
+        pedidoId: string;
+        pedido: string | null;
+        cliente: string | null;
+        data: Date | null;
+        venda: number;
+        comprovante: 'sem' | 'parcial' | 'confere' | 'excedente' | 'na';
+        invalidos: number;
+        pagamentos: Array<{ forma: string; parcelas: number | null; valor: number; valorLido: boolean }>;
+      }>;
+    };
     pendencias: { semNota: number; aguardando: number; parciais: number; notasConferir: number; dispensados: number; valorSemCusto: number };
   }> {
     const { from, to } = monthRange(month);
@@ -221,13 +296,37 @@ export class FiscalPeriodService {
       take: 5000,
       select: {
         ...DOC_SELECT,
+        valorFrete: true,
+        valorProdutos: true,
+        freteCheckedAt: true,
+        freteValorRef: true,
         fiscalReview: { select: ORDER_REVIEW_SELECT },
         fiscalInvoices: ORDER_INVOICES_SELECT,
         fiscalAdjustments: ORDER_ADJ_SELECT,
+        clienteNome: true,
+        receipts: { select: { valor: true, metodo: true, parcelas: true, ehComprovante: true } },
       },
+      orderBy: [{ data: 'asc' }, { numero: 'asc' }],
     });
     const now = Date.now();
+    // Pagamentos (comprovantes anexados nos pedidos): forma, parcelas e valor.
+    const porForma: Record<string, number> = {};
+    const pedidosPorForma: Record<string, number> = {};
+    let semComprovante = 0;
+    let valorSemComprovante = 0;
+    const pedidosPg: Array<{
+      pedidoId: string;
+      pedido: string | null;
+      cliente: string | null;
+      data: Date | null;
+      venda: number;
+      comprovante: 'sem' | 'parcial' | 'confere' | 'excedente' | 'na';
+      invalidos: number;
+      pagamentos: Array<{ forma: string; parcelas: number | null; valor: number; valorLido: boolean }>;
+    }> = [];
     let faturamento = 0;
+    let frete = 0;
+    let fretePendentes = 0;
     let custoNotas = 0;
     let abatimentos = 0;
     let semNota = 0;
@@ -239,6 +338,38 @@ export class FiscalPeriodService {
     for (const d of docs) {
       const venda = num(d.valor);
       faturamento += venda;
+      const validos = d.receipts.filter((r) => r.ehComprovante !== false);
+      const soma = validos.reduce((s, r) => s + num(r.valor), 0);
+      const pagamentos = validos.map((r) => {
+        // Valor não lido do arquivo: com 1 comprovante só, vale o valor do pedido.
+        const lido = r.valor != null;
+        const valor = lido ? num(r.valor) : validos.length === 1 ? venda : 0;
+        return { forma: formaKey(r.metodo, r.parcelas), parcelas: r.parcelas ?? null, valor: r2(valor), valorLido: lido };
+      });
+      const formasDoPedido = new Set<string>();
+      for (const p of pagamentos) {
+        porForma[p.forma] = r2((porForma[p.forma] ?? 0) + p.valor);
+        formasDoPedido.add(p.forma);
+      }
+      for (const f of formasDoPedido) pedidosPorForma[f] = (pedidosPorForma[f] ?? 0) + 1;
+      if (!validos.length) {
+        semComprovante++;
+        valorSemComprovante += venda;
+      }
+      pedidosPg.push({
+        pedidoId: d.id,
+        pedido: d.numero,
+        cliente: d.clienteNome,
+        data: d.data,
+        venda: r2(venda),
+        comprovante: comprovanteStatus('PEDIDO', venda, validos.length, soma),
+        invalidos: d.receipts.length - validos.length,
+        pagamentos,
+      });
+      // Frete só vale quando apurado PARA O VALOR ATUAL do pedido (mesma regra de Comissões).
+      const apurado = d.freteCheckedAt != null && d.valorProdutos != null && d.freteValorRef != null && num(d.freteValorRef) === venda;
+      if (apurado) frete += num(d.valorFrete);
+      else fretePendentes++;
       if (d.fiscalInvoices.length) {
         const c = orderCost(d);
         custoNotas += c.custoNotas;
@@ -255,7 +386,22 @@ export class FiscalPeriodService {
       }
     }
     return {
-      base: { faturamento: r2(faturamento), pedidos: docs.length, custoNotas: r2(custoNotas), abatimentos: r2(abatimentos) },
+      base: {
+        faturamento: r2(faturamento),
+        pedidos: docs.length,
+        custoNotas: r2(custoNotas),
+        abatimentos: r2(abatimentos),
+        frete: r2(frete),
+        fretePendentes,
+        porForma,
+      },
+      pagamentos: {
+        porForma: Object.entries(porForma)
+          .map(([forma, valor]) => ({ forma, valor, pedidos: pedidosPorForma[forma] ?? 0 }))
+          .sort((a, b) => b.valor - a.valor),
+        semComprovante: { pedidos: semComprovante, valor: r2(valorSemComprovante) },
+        pedidos: pedidosPg,
+      },
       pendencias: { semNota, aguardando, parciais, notasConferir, dispensados, valorSemCusto: r2(valorSemCusto) },
     };
   }

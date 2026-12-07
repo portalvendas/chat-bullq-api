@@ -1,4 +1,8 @@
-import { computeResultado, custoTaxas, emptyCustos, formaKey, sanitizeCustos, sanitizeTaxas, taxaDe } from './period-result.util';
+import {
+  readVigencias,
+  taxasVigentes,
+  upsertVigencia,
+  sanitizeVigencia, computeResultado, custoTaxas, emptyCustos, formaKey, sanitizeCustos, sanitizeTaxas, taxaDe } from './period-result.util';
 
 describe('fechamento do período', () => {
   it('calcula o resultado do mês', () => {
@@ -35,5 +39,24 @@ describe('fechamento do período', () => {
   it('sem faturamento não divide por zero', () => {
     const r = computeResultado({ faturamento: 0, pedidos: 0, custoNotas: 0, abatimentos: 0 }, emptyCustos());
     expect(r.indicadores).toMatchObject({ ticketMedio: null, roas: null, resultadoPct: null });
+  });
+});
+
+describe('vigência das taxas (Configurar)', () => {
+  const t = (desde: string, pix: number) => ({ desde, pix, boleto: 0, credito: Array.from({ length: 12 }, () => 0) });
+  it('usa a vigência mais recente que começou até o mês', () => {
+    const v = readVigencias([t('2027-02', 0.9), t('2026-10', 0.5)]);
+    expect(v.map((x) => x.desde)).toEqual(['2026-10', '2027-02']);
+    expect(taxasVigentes(v, '2026-09')).toBeNull();
+    expect(taxasVigentes(v, '2026-11')?.pix).toBe(0.5);
+    expect(taxasVigentes(v, '2027-02')?.pix).toBe(0.9);
+    expect(taxasVigentes(v, '2027-05')?.pix).toBe(0.9);
+  });
+  it('substitui a vigência do mesmo mês e valida o mês', () => {
+    const v = upsertVigencia(readVigencias([t('2026-10', 0.5)]), sanitizeVigencia(t('2026-10', 0.7)));
+    expect(v).toHaveLength(1);
+    expect(v[0].pix).toBe(0.7);
+    expect(() => sanitizeVigencia({ desde: '2026-13' })).toThrow('AAAA-MM');
+    expect(readVigencias([{ desde: 'x' }, t('2026-10', 99)])).toEqual([]);
   });
 });

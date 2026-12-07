@@ -2956,6 +2956,9 @@ model FiscalCloseConfig {
   startDate      DateTime @map("start_date")
   /// Dias sem nota até o pedido aparecer como pendente.
   staleDays      Int      @default(20) @map("stale_days")
+  /// Taxas de pagamento (%) por vigência: [{ desde: "AAAA-MM", pix, boleto, credito[12] }].
+  /// Cada mês aberto usa a vigência mais recente com desde <= mês; o fechado guarda na foto.
+  taxas          Json?
   updatedAt      DateTime @updatedAt @map("updated_at")
 
   @@map("fiscal_close_configs")

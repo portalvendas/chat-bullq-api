@@ -7,6 +7,7 @@ import { faturamento, somaQuantidades, type Faturamento } from './invoicing-stat
 import { conferirItens, type ConferenciaItens, type NotaItem, type PedidoItem } from './item-match.util';
 import { sugerir, type Sugestao, type SugestaoCandidato, type SugestaoNota } from './suggest.util';
 import { isZip, readZipEntries, ZipReadError } from './zip-reader.util';
+import { readVigencias, sanitizeVigencia, upsertVigencia, type TaxaVigencia } from './period-result.util';
 import { nameMatches, NfeParseError, parseNfeDetail, parseNfeXml, type NfeDetail, type OrderRef, type ParsedNfe } from './nfe-parser.util';
 
 /** Situações do Tiny que não são venda efetiva. */
@@ -1160,12 +1161,17 @@ export class FiscalCloseService {
 
   // ── Configuração ──────────────────────────────────────────────────────
 
-  async getConfig(org: string): Promise<{ startDate: Date; staleDays: number }> {
+  async getConfig(org: string): Promise<{ startDate: Date; staleDays: number; taxas: TaxaVigencia[] }> {
     const c = await this.prisma.fiscalCloseConfig.findUnique({ where: { organizationId: org } });
-    return { startDate: c?.startDate ?? DEFAULT_START, staleDays: c?.staleDays ?? DEFAULT_STALE_DAYS };
+    return { startDate: c?.startDate ?? DEFAULT_START, staleDays: c?.staleDays ?? DEFAULT_STALE_DAYS, taxas: readVigencias(c?.taxas) };
   }
 
-  async updateConfig(org: string, body: { startDate?: string; staleDays?: number }) {
+  /**
+   * Data de início, dias sem nota e taxas de pagamento. `taxas` inclui/substitui
+   * a vigência daquele mês; `removerTaxasDesde` apaga uma vigência. Meses já
+   * fechados não mudam (as taxas deles estão na foto).
+   */
+  async updateConfig(org: string, body: { startDate?: string; staleDays?: number; taxas?: unknown; removerTaxasDesde?: string }) {
     const cur = await this.getConfig(org);
     let startDate = cur.startDate;
     if (body.startDate) {
@@ -1177,10 +1183,20 @@ export class FiscalCloseService {
     if (!Number.isFinite(staleDays) || staleDays < 1 || staleDays > 365) {
       throw new BadRequestException('Dias sem nota deve ser entre 1 e 365');
     }
+    let taxas = cur.taxas;
+    if (body.taxas != null) {
+      try {
+        taxas = upsertVigencia(taxas, sanitizeVigencia(body.taxas));
+      } catch (e: any) {
+        throw new BadRequestException(e.message);
+      }
+    }
+    if (body.removerTaxasDesde) taxas = taxas.filter((v) => v.desde !== body.removerTaxasDesde);
+    const taxasJson = taxas as unknown as Prisma.InputJsonValue;
     await this.prisma.fiscalCloseConfig.upsert({
       where: { organizationId: org },
-      create: { organizationId: org, startDate, staleDays },
-      update: { startDate, staleDays },
+      create: { organizationId: org, startDate, staleDays, taxas: taxasJson },
+      update: { startDate, staleDays, taxas: taxasJson },
     });
     return this.getConfig(org);
   }

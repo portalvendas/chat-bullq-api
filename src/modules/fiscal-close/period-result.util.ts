@@ -121,6 +121,48 @@ export function sanitizeTaxas(raw: any): PeriodTaxas {
   };
 }
 
+/**
+ * Taxas cadastradas em "Configurar", válidas A PARTIR de um mês (AAAA-MM) até a
+ * próxima vigência. Ex.: [{desde:'2026-10',…}, {desde:'2027-02',…}] → nov/2026
+ * usa a de out/2026; mar/2027 usa a de fev/2027. Mês fechado guarda as suas na foto.
+ */
+export interface TaxaVigencia extends PeriodTaxas {
+  desde: string;
+}
+
+export function sanitizeVigencia(raw: any): TaxaVigencia {
+  const desde = String(raw?.desde ?? '');
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(desde)) throw new Error('Informe o mês a partir do qual as taxas valem (AAAA-MM)');
+  return { desde, ...sanitizeTaxas(raw) };
+}
+
+/** Lê as vigências salvas (ignora as inválidas), ordenadas da mais antiga para a mais nova. */
+export function readVigencias(raw: unknown): TaxaVigencia[] {
+  if (!Array.isArray(raw)) return [];
+  const out = new Map<string, TaxaVigencia>();
+  for (const r of raw) {
+    try {
+      const v = sanitizeVigencia(r);
+      out.set(v.desde, v);
+    } catch {
+      /* vigência inválida salva — ignora */
+    }
+  }
+  return [...out.values()].sort((a, b) => a.desde.localeCompare(b.desde));
+}
+
+/** Vigência que vale no mês (a mais recente com desde ≤ mês), ou null. */
+export function taxasVigentes(vigencias: TaxaVigencia[], month: string): TaxaVigencia | null {
+  let found: TaxaVigencia | null = null;
+  for (const v of vigencias) if (v.desde <= month) found = v;
+  return found;
+}
+
+/** Inclui/substitui a vigência do mesmo mês. */
+export function upsertVigencia(vigencias: TaxaVigencia[], v: TaxaVigencia): TaxaVigencia[] {
+  return [...vigencias.filter((x) => x.desde !== v.desde), v].sort((a, b) => a.desde.localeCompare(b.desde));
+}
+
 /** Taxas salvas têm algum valor? (para herdar as do mês anterior quando o mês está em branco) */
 export function hasTaxas(t: PeriodTaxas | undefined | null): boolean {
   return !!t && (t.pix > 0 || t.boleto > 0 || t.credito.some((x) => x > 0));

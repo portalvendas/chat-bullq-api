@@ -201,12 +201,14 @@ export class FiscalCloseController {
   }
 
   @Put('config')
-  @ApiOperation({ summary: 'Atualiza data de início (AAAA-MM-DD) e dias sem nota' })
+  @ApiOperation({ summary: 'Atualiza data de início (AAAA-MM-DD), dias sem nota e taxas de pagamento por vigência' })
   updateConfig(
     @CurrentOrg('id') org: string,
     @Body('startDate') startDate?: string,
     @Body('staleDays') staleDays?: number,
+    @Body('taxas') taxas?: unknown,
+    @Body('removerTaxasDesde') removerTaxasDesde?: string,
   ) {
-    return this.service.updateConfig(org, { startDate, staleDays });
+    return this.service.updateConfig(org, { startDate, staleDays, taxas, removerTaxasDesde });
   }
 }

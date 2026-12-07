@@ -18,8 +18,10 @@ import {
   emptyCustos,
   formaKey,
   hasTaxas,
+  readVigencias,
   sanitizeCustos,
   sanitizeTaxas,
+  taxasVigentes,
   type PeriodBase,
   type PeriodCustos,
   type PeriodTaxas,
@@ -46,6 +48,29 @@ function assertMonth(month: unknown): string {
  * Ao FECHAR, a foto dos números fica salva (snapshot) e o mês TRAVA (ver
  * PeriodLockService) até o dono REABRIR para edição.
  */
+/** Por que a forma de pagamento de um comprovante ficou "Não identificada". */
+export type MotivoNaoIdentificada = 'falhou' | 'pendente' | 'ia' | 'manual';
+
+function motivoNaoIdentificada(statusExtracao: string | null): MotivoNaoIdentificada {
+  if (statusExtracao === 'falhou') return 'falhou'; // leitura por IA falhou (arquivo ilegível/formato não suportado/erro)
+  if (statusExtracao === 'manual') return 'manual'; // editado à mão sem forma
+  if (statusExtracao === 'ok') return 'ia'; // IA leu, mas não reconheceu a forma
+  return 'pendente'; // leitura não concluída
+}
+
+/** Um comprovante válido do pedido, já com a forma normalizada. */
+export interface PagamentoLinha {
+  receiptId: string;
+  forma: string;
+  parcelas: number | null;
+  valor: number;
+  valorLido: boolean;
+  motivo: MotivoNaoIdentificada | null;
+  observacao: string | null;
+  url: string;
+  fileName: string | null;
+}
+
 @Injectable()
 export class FiscalPeriodService {
   private readonly logger = new Logger(FiscalPeriodService.name);
@@ -94,9 +119,15 @@ export class FiscalPeriodService {
     ]);
     let custos = row ? this.readCustos(row.custos) : null;
     const closed = row?.status === 'CLOSED';
-    // Taxas em branco neste mês → herda as do último mês que tem (a maquininha raramente muda).
+    // Taxas: as cadastradas em "Configurar" (vigência) valem para os meses abertos.
+    // Sem vigência cadastrada → as salvas no mês ou, em branco, as do último mês que tem.
     let taxasHerdadasDe: string | null = null;
-    if (!closed && !hasTaxas(custos?.taxas)) {
+    let taxasDesde: string | null = null;
+    const vig = closed ? null : await this.taxasDoMes(org, month);
+    if (vig) {
+      taxasDesde = vig.desde;
+      custos = { ...(custos ?? { ...emptyCustos(), vendedores: sugestao.map((v) => ({ ...v })) }), taxas: vig.taxas };
+    } else if (!closed && !hasTaxas(custos?.taxas)) {
       const prev = await this.taxasAnteriores(org, month);
       if (prev) {
         taxasHerdadasDe = prev.month;
@@ -124,6 +155,7 @@ export class FiscalPeriodService {
       pendencias: base.pendencias,
       pagamentos: base.pagamentos,
       taxasHerdadasDe,
+      taxasDesde,
       resultado: computeResultado(base.base, custos ?? { ...emptyCustos(), vendedores: sugestao }),
       snapshot: closed ? (row!.snapshot as any) : null,
       closedAt: row?.closedAt ?? null,
@@ -147,6 +179,8 @@ export class FiscalPeriodService {
       select: { status: true },
     });
     if (cur?.status === 'CLOSED') throw new BadRequestException(`O fechamento de ${mesLabel(month)} está fechado. Reabra para editar.`);
+    const vig = await this.taxasDoMes(org, month);
+    if (vig) custos.taxas = vig.taxas;
     await this.prisma.fiscalPeriodClose.upsert({
       where: { uq_fiscal_period_org_month: { organizationId: org, month } },
       create: { organizationId: org, month, custos: custos as unknown as Prisma.InputJsonValue },
@@ -173,6 +207,8 @@ export class FiscalPeriodService {
     } catch (e: any) {
       throw new BadRequestException(e.message);
     }
+    const vig = await this.taxasDoMes(org, month);
+    if (vig) custos.taxas = vig.taxas; // a foto guarda as taxas vigentes no fechamento
     const { base, pendencias } = await this.base(org, month);
     const totalPend = pendencias.semNota + pendencias.aguardando + pendencias.parciais + pendencias.notasConferir;
     if (totalPend > 0 && !aceitarPendencias) {
@@ -243,6 +279,13 @@ export class FiscalPeriodService {
   }
 
   /** Taxas do último mês anterior que as tem cadastradas. */
+  /** Taxas cadastradas em "Configurar" que valem no mês (vigência), ou null. */
+  private async taxasDoMes(org: string, month: string): Promise<{ taxas: PeriodTaxas; desde: string } | null> {
+    const cfg = await this.prisma.fiscalCloseConfig.findUnique({ where: { organizationId: org }, select: { taxas: true } });
+    const v = taxasVigentes(readVigencias(cfg?.taxas), month);
+    return v ? { taxas: { pix: v.pix, boleto: v.boleto, credito: [...v.credito] }, desde: v.desde } : null;
+  }
+
   private async taxasAnteriores(org: string, month: string): Promise<{ month: string; taxas: PeriodTaxas } | null> {
     const rows = await this.prisma.fiscalPeriodClose.findMany({
       where: { organizationId: org, month: { lt: month } },
@@ -283,7 +326,7 @@ export class FiscalPeriodService {
         venda: number;
         comprovante: 'sem' | 'parcial' | 'confere' | 'excedente' | 'na';
         invalidos: number;
-        pagamentos: Array<{ forma: string; parcelas: number | null; valor: number; valorLido: boolean }>;
+        pagamentos: PagamentoLinha[];
       }>;
     };
     pendencias: { semNota: number; aguardando: number; parciais: number; notasConferir: number; dispensados: number; valorSemCusto: number };
@@ -304,7 +347,10 @@ export class FiscalPeriodService {
         fiscalInvoices: ORDER_INVOICES_SELECT,
         fiscalAdjustments: ORDER_ADJ_SELECT,
         clienteNome: true,
-        receipts: { select: { valor: true, metodo: true, parcelas: true, ehComprovante: true } },
+        receipts: {
+          select: { id: true, url: true, fileName: true, valor: true, metodo: true, parcelas: true, ehComprovante: true, statusExtracao: true, observacao: true },
+          orderBy: { createdAt: 'asc' },
+        },
       },
       orderBy: [{ data: 'asc' }, { numero: 'asc' }],
     });
@@ -322,7 +368,7 @@ export class FiscalPeriodService {
       venda: number;
       comprovante: 'sem' | 'parcial' | 'confere' | 'excedente' | 'na';
       invalidos: number;
-      pagamentos: Array<{ forma: string; parcelas: number | null; valor: number; valorLido: boolean }>;
+      pagamentos: PagamentoLinha[];
     }> = [];
     let faturamento = 0;
     let frete = 0;
@@ -344,7 +390,18 @@ export class FiscalPeriodService {
         // Valor não lido do arquivo: com 1 comprovante só, vale o valor do pedido.
         const lido = r.valor != null;
         const valor = lido ? num(r.valor) : validos.length === 1 ? venda : 0;
-        return { forma: formaKey(r.metodo, r.parcelas), parcelas: r.parcelas ?? null, valor: r2(valor), valorLido: lido };
+        const forma = formaKey(r.metodo, r.parcelas);
+        return {
+          receiptId: r.id,
+          forma,
+          parcelas: r.parcelas ?? null,
+          valor: r2(valor),
+          valorLido: lido,
+          motivo: forma === 'desconhecido' ? motivoNaoIdentificada(r.statusExtracao) : null,
+          observacao: r.observacao,
+          url: r.url,
+          fileName: r.fileName,
+        };
       });
       const formasDoPedido = new Set<string>();
       for (const p of pagamentos) {

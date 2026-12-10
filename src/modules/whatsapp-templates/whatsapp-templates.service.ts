@@ -310,11 +310,19 @@ export class WhatsappTemplatesService {
       const existing = await this.findAtMeta(ver, waba, metaName, tpl.language, tpl.externalId, auth);
       let data: any;
       if (existing) {
-        const res = await axios.post(
-          `https://graph.facebook.com/${ver}/${existing.id}`,
-          { components, ...(existing.status !== 'APPROVED' ? { category: tpl.category } : {}) },
-          auth,
-        );
+        const url = `https://graph.facebook.com/${ver}/${existing.id}`;
+        let res: any;
+        try {
+          res = await axios.post(url, { components, ...(existing.status !== 'APPROVED' ? { category: tpl.category } : {}) }, auth);
+        } catch (e: any) {
+          // A Meta recusa mudar a categoria de modelo que ELA considera aprovado
+          // ("You cannot update an approved template category"), mesmo quando o
+          // status lido ainda é outro. Reenvia só o conteúdo; a categoria fica a da Meta.
+          const m = String(e?.response?.data?.error?.error_user_msg ?? e?.response?.data?.error?.message ?? '');
+          if (!/category/i.test(m)) throw e;
+          this.logger.warn(`Template ${existing.id}: Meta não aceitou mudar a categoria (${m}) — reenviando só o conteúdo`);
+          res = await axios.post(url, { components }, auth);
+        }
         data = { id: existing.id, status: res.data?.success === false ? existing.status : 'PENDING' };
         this.logger.log(`Template "${tpl.name}" já existia na Meta (${existing.id}, ${existing.status}) — editado e reenviado para análise`);
       } else {

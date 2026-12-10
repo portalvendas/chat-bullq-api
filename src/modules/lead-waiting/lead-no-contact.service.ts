@@ -20,7 +20,7 @@ const BATCH = 500;
  * seg–sáb 08h–20h (mesma janela do alerta "lead esperando resposta"). Assim a
  * contagem é sempre em horário comercial, como decidido.
  */
-const FALLBACK_SCHEDULE = {
+export const FALLBACK_SCHEDULE = {
   monday: { enabled: true, windows: [['08:00', '20:00']] },
   tuesday: { enabled: true, windows: [['08:00', '20:00']] },
   wednesday: { enabled: true, windows: [['08:00', '20:00']] },

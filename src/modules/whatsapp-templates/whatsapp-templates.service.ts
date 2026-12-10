@@ -42,6 +42,7 @@ function bodyFromComponents(components: unknown): string | undefined {
   return typeof text === 'string' ? text : undefined;
 }
 
+import { metaComponents } from './meta-components.util';
 @Injectable()
 export class WhatsappTemplatesService {
   private readonly logger = new Logger(WhatsappTemplatesService.name);
@@ -99,7 +100,9 @@ export class WhatsappTemplatesService {
         name: dto.name,
         bodyText,
         waba: dto.waba ?? null,
-        status: dto.status ?? 'APPROVED',
+        // Criado aqui = ainda NÃO existe na Meta. Vira PENDING ao enviar para
+        // aprovação e APPROVED/REJECTED pela sincronização (nunca à mão).
+        status: 'DRAFT',
         category: dto.category ?? 'MARKETING',
         language: dto.language ?? 'pt_BR',
         components:
@@ -131,7 +134,6 @@ export class WhatsappTemplatesService {
           ? { components: dto.components as Prisma.InputJsonValue }
           : {}),
         ...(dto.waba !== undefined ? { waba: dto.waba } : {}),
-        ...(dto.status !== undefined ? { status: dto.status } : {}),
         ...(dto.category !== undefined ? { category: dto.category } : {}),
         ...(dto.language !== undefined ? { language: dto.language } : {}),
       },
@@ -217,6 +219,35 @@ export class WhatsappTemplatesService {
     );
   }
 
+  /**
+   * Modelo já cadastrado na Meta com esse nome+idioma: pelo externalId salvo ou
+   * buscando por nome no WABA. Null = não existe (cria).
+   * Ex.: GET /{waba}/message_templates?name=primeiro_contato&fields=id,name,language,status
+   */
+  private async findAtMeta(
+    ver: string,
+    waba: string,
+    metaName: string,
+    language: string,
+    externalId: string | null,
+    auth: Record<string, any>,
+  ): Promise<{ id: string; status: string } | null> {
+    try {
+      if (externalId) {
+        const { data } = await axios.get(`https://graph.facebook.com/${ver}/${externalId}?fields=id,status`, auth);
+        if (data?.id) return { id: String(data.id), status: String(data.status ?? '') };
+      }
+    } catch (err: any) {
+      this.logger.warn(`Template ${externalId} não encontrado na Meta pelo id: ${err?.response?.data?.error?.message ?? err?.message}`);
+    }
+    const { data } = await axios.get(
+      `https://graph.facebook.com/${ver}/${waba}/message_templates?name=${encodeURIComponent(metaName)}&fields=id,name,language,status&limit=50`,
+      auth,
+    );
+    const hit = (data?.data ?? []).find((t: any) => t.name === metaName && t.language === language);
+    return hit ? { id: String(hit.id), status: String(hit.status ?? '') } : null;
+  }
+
   /** Acha um canal WHATSAPP_OFFICIAL da org compatível com o WABA do template. */
   private async pickChannel(organizationId: string, waba?: string | null) {
     const channels = await this.prisma.channel.findMany({
@@ -267,25 +298,32 @@ export class WhatsappTemplatesService {
     }
 
     const metaName = tpl.metaName || this.toMetaName(tpl.name);
-    const existingComponents = Array.isArray(tpl.components)
-      ? (tpl.components as any[])
-      : [];
-    const hasBody = existingComponents.some((c) => c?.type === 'BODY');
-    const components = hasBody
-      ? existingComponents
-      : [{ type: 'BODY', text: tpl.bodyText }];
+    // Exemplos das variáveis (exigidos pela Meta) + sem botões vazios.
+    const components = metaComponents(tpl.components, tpl.bodyText);
 
+    const auth = { headers: { Authorization: `Bearer ${token}` }, timeout: 30000 };
     try {
-      const { data } = await axios.post(
-        `https://graph.facebook.com/${ver}/${waba}/message_templates`,
-        {
-          name: metaName,
-          language: tpl.language,
-          category: tpl.category,
-          components,
-        },
-        { headers: { Authorization: `Bearer ${token}` }, timeout: 30000 },
-      );
+      // Já existe na Meta (rejeitado, pausado ou aprovado)? Criar de novo com o
+      // mesmo nome+idioma é recusado ("There is already Portuguese (BR) content
+      // for this template") — então EDITA o existente (POST /{template_id}),
+      // que volta para análise. Categoria só muda em modelo não aprovado.
+      const existing = await this.findAtMeta(ver, waba, metaName, tpl.language, tpl.externalId, auth);
+      let data: any;
+      if (existing) {
+        const res = await axios.post(
+          `https://graph.facebook.com/${ver}/${existing.id}`,
+          { components, ...(existing.status !== 'APPROVED' ? { category: tpl.category } : {}) },
+          auth,
+        );
+        data = { id: existing.id, status: res.data?.success === false ? existing.status : 'PENDING' };
+        this.logger.log(`Template "${tpl.name}" já existia na Meta (${existing.id}, ${existing.status}) — editado e reenviado para análise`);
+      } else {
+        ({ data } = await axios.post(
+          `https://graph.facebook.com/${ver}/${waba}/message_templates`,
+          { name: metaName, language: tpl.language, category: tpl.category, components },
+          auth,
+        ));
+      }
       const status = (data?.status as string) || 'PENDING';
       await this.prisma.whatsappTemplate.update({
         where: { id },

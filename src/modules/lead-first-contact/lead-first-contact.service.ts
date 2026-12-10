@@ -8,6 +8,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { humanOutboundSql } from '../../common/waiting-reply.sql';
 import { isOpenAt, type ExpedienteOrg } from '../../common/business-hours/business-hours.util';
 import { FALLBACK_SCHEDULE } from '../lead-waiting/lead-no-contact.service';
+import { existsAtMeta } from '../whatsapp-templates/meta-components.util';
 import {
   MAX_AGE_HOURS,
   PER_RUN,
@@ -104,8 +105,8 @@ export class LeadFirstContactService {
     const tpl = cfg.templateId
       ? await this.prisma.whatsappTemplate.findFirst({ where: { id: cfg.templateId, organizationId: org } })
       : null;
-    if (!tpl || tpl.status !== 'APPROVED') {
-      this.warnOnce(org, `1º contato: modelo ${cfg.templateId ?? '—'} não está aprovado — nada enviado (org ${org}).`);
+    if (!tpl || tpl.status !== 'APPROVED' || !existsAtMeta(tpl)) {
+      this.warnOnce(org, `1º contato: modelo ${cfg.templateId ?? '—'} não está aprovado na Meta — nada enviado (org ${org}).`);
       return r;
     }
     const channels = await this.officialChannels(org);
@@ -390,7 +391,7 @@ export class LeadFirstContactService {
       this.officialChannels(org),
       this.prisma.whatsappTemplate.findMany({
         where: { organizationId: org, status: 'APPROVED' },
-        select: { id: true, name: true, language: true, bodyText: true, category: true, channelId: true, waba: true, components: true },
+        select: { id: true, name: true, language: true, bodyText: true, category: true, channelId: true, waba: true, components: true, externalId: true, source: true },
         orderBy: { name: 'asc' },
       }),
       this.prisma.pipeline.findMany({
@@ -421,7 +422,9 @@ export class LeadFirstContactService {
       config,
       opcoes: {
         canais: canais.map(({ id, name }) => ({ id, name })),
-        modelos: modelos.map((m) => ({ ...m, variaveis: countVars(m.bodyText) })),
+        modelos: modelos
+          .filter((m) => existsAtMeta(m)) // só os que existem de fato na Meta
+          .map(({ externalId: _e, source: _s, ...m }) => ({ ...m, variaveis: countVars(m.bodyText) })),
         funis: funis.map((p) => ({ id: p.id, name: p.name, etapas: p.stages.filter((s) => s.type === 'NORMAL').map((s) => ({ id: s.id, name: s.name })) })),
       },
       resumo,
@@ -453,9 +456,10 @@ export class LeadFirstContactService {
     if (cfg.templateId) {
       const t = await this.prisma.whatsappTemplate.findFirst({
         where: { id: cfg.templateId, organizationId: org },
-        select: { status: true, bodyText: true, components: true },
+        select: { status: true, bodyText: true, components: true, externalId: true, source: true },
       });
       if (!t) throw new BadRequestException('Modelo não encontrado');
+      if (!existsAtMeta(t)) throw new BadRequestException('Esse modelo ainda não foi enviado à Meta — use "Enviar para aprovação" em Modelos');
       if (cfg.enabled && t.status !== 'APPROVED') throw new BadRequestException('O modelo ainda não foi aprovado pela Meta');
       if (countVars(t.bodyText) > 2) throw new BadRequestException('O modelo pode ter no máximo 2 variáveis: {{1}} cliente e {{2}} vendedora');
       const header = (Array.isArray(t.components) ? (t.components as any[]) : []).find((c) => String(c?.type).toUpperCase() === 'HEADER');

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
@@ -13,6 +14,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 import { CADENCE_QUEUE } from './cadences.constants';
+import { countVars, renderBody, templatePayload, templateParams } from '../lead-first-contact/first-contact.util';
 import {
   ActionKind,
   GraphNode,
@@ -25,6 +27,19 @@ import {
 } from './cadences.graph';
 import { KommoModel, kommoToGraph } from './kommo-import';
 import { nextOpenFrom, isOpenAt } from '../../common/business-hours/business-hours.util';
+import { BroadcastAudienceService } from '../broadcast/audience.service';
+import {
+  ORCAMENTO_SITUACOES_EXCLUIDAS,
+  PEDIDO_SITUACOES_EXCLUIDAS,
+} from '../proposal-recovery/proposal-recovery.constants';
+import {
+  PROPOSAL_SCAN_LIMIT,
+  proposalWindow,
+  readProposalTrigger,
+  sanitizeProposalTrigger,
+  situacaoExcluida,
+  type ProposalTriggerConfig,
+} from './proposal-trigger.util';
 
 /** Passo TIPADO do workflow (formato linear legado, ainda aceito no input). */
 export type WorkflowStep =
@@ -45,8 +60,10 @@ export interface CadenceInput {
   name: string;
   description?: string | null;
   active?: boolean;
-  triggerType?: 'MANUAL' | 'TAG_ADDED' | 'STAGE_ENTERED' | 'INACTIVITY';
+  triggerType?: 'MANUAL' | 'TAG_ADDED' | 'STAGE_ENTERED' | 'INACTIVITY' | 'PROPOSAL';
   triggerValue?: string | null;
+  /** Filtros do gatilho PROPOSAL (ver proposal-trigger.util). */
+  triggerConfig?: unknown;
   stopOnReply?: boolean;
   businessHoursOnly?: boolean;
   /** Janela de execução por horário: ALWAYS | BUSINESS_HOURS | OUTSIDE_HOURS. */
@@ -90,6 +107,16 @@ export class CadencesService implements OnModuleInit {
     } catch (err: any) {
       this.logger.warn(`Falha ao agendar inactivity-scan: ${err?.message ?? err}`);
     }
+    // Gatilho por ORÇAMENTO lançado: varre a cada 15 min.
+    try {
+      await this.queue.add(
+        'proposal-scan',
+        { kind: 'proposal-scan' },
+        { repeat: { every: 15 * 60 * 1000 }, removeOnComplete: true, removeOnFail: 20 },
+      );
+    } catch (err: any) {
+      this.logger.warn(`Falha ao agendar proposal-scan: ${err?.message ?? err}`);
+    }
   }
 
   constructor(
@@ -115,7 +142,18 @@ export class CadencesService implements OnModuleInit {
     return c;
   }
 
+  /** Valida a config do gatilho PROPOSAL (400 com a mensagem para o usuário). */
+  private triggerConfigFor(triggerType: string | undefined, raw: unknown): ProposalTriggerConfig | Record<string, never> {
+    if (triggerType !== 'PROPOSAL') return {};
+    try {
+      return sanitizeProposalTrigger(raw ?? {});
+    } catch (e: any) {
+      throw new BadRequestException(e.message);
+    }
+  }
+
   create(organizationId: string, dto: CadenceInput) {
+    const triggerConfig = this.triggerConfigFor(dto.triggerType, dto.triggerConfig);
     return this.prisma.cadence.create({
       data: {
         organizationId,
@@ -124,6 +162,7 @@ export class CadencesService implements OnModuleInit {
         active: dto.active ?? true,
         triggerType: dto.triggerType ?? 'MANUAL',
         triggerValue: dto.triggerValue ?? null,
+        triggerConfig: triggerConfig as any,
         stopOnReply: dto.stopOnReply ?? true,
         businessHoursOnly: dto.businessHoursOnly ?? false,
         runWindow: dto.runWindow ?? 'ALWAYS',
@@ -136,7 +175,12 @@ export class CadencesService implements OnModuleInit {
   }
 
   async update(id: string, organizationId: string, dto: CadenceInput) {
-    await this.get(id, organizationId);
+    const cur = await this.get(id, organizationId);
+    const tType = dto.triggerType ?? cur.triggerType;
+    const triggerConfig =
+      dto.triggerConfig !== undefined || dto.triggerType !== undefined
+        ? this.triggerConfigFor(tType, dto.triggerConfig ?? cur.triggerConfig)
+        : undefined;
     return this.prisma.cadence.update({
       where: { id },
       data: {
@@ -145,6 +189,7 @@ export class CadencesService implements OnModuleInit {
         ...(dto.active !== undefined ? { active: dto.active } : {}),
         ...(dto.triggerType !== undefined ? { triggerType: dto.triggerType } : {}),
         ...(dto.triggerValue !== undefined ? { triggerValue: dto.triggerValue } : {}),
+        ...(triggerConfig !== undefined ? { triggerConfig: triggerConfig as any } : {}),
         ...(dto.stopOnReply !== undefined ? { stopOnReply: dto.stopOnReply } : {}),
         ...(dto.businessHoursOnly !== undefined
           ? { businessHoursOnly: dto.businessHoursOnly }
@@ -180,6 +225,7 @@ export class CadencesService implements OnModuleInit {
         active: false,
         triggerType: c.triggerType,
         triggerValue: c.triggerValue,
+        triggerConfig: c.triggerConfig as any,
         stopOnReply: c.stopOnReply,
         businessHoursOnly: c.businessHoursOnly,
         runWindow: (c as { runWindow?: string }).runWindow ?? 'ALWAYS',
@@ -599,6 +645,199 @@ export class CadencesService implements OnModuleInit {
         );
       }
     }
+  }
+
+  // ─── Gatilho por ORÇAMENTO lançado (PROPOSAL) ─────────────────
+
+  /**
+   * Orçamentos do Tiny elegíveis para um bot PROPOSAL (ver proposal-trigger.util).
+   * Retorna os elegíveis (mais antigos primeiro) — sem decidir a conversa.
+   * Ex.: findProposalCandidates(org, { minDays: 2, maxDays: 30, ... }, cadenceId)
+   *   → [{ id: 'doc1', contactId: 'ct1', numero: '1203', valor: 1800, data, clienteNome }]
+   */
+  private async findProposalCandidates(organizationId: string, cfg: ProposalTriggerConfig, cadenceId: string | null) {
+    const { from, to } = proposalWindow(new Date(), cfg);
+    const docs = await this.prisma.tinyDocument.findMany({
+      where: {
+        organizationId,
+        kind: 'ORCAMENTO',
+        contactId: { not: null },
+        OR: [{ data: { gte: from, lte: to } }, { data: null, createdAt: { gte: from, lte: to } }],
+        ...(cfg.minValue ? { valor: { gte: cfg.minValue } } : {}),
+      },
+      select: { id: true, numero: true, data: true, createdAt: true, valor: true, situacao: true, contactId: true, clienteNome: true },
+      orderBy: [{ data: 'asc' }, { createdAt: 'asc' }],
+      take: 1000,
+    });
+    let list = docs.filter((d) => !situacaoExcluida(d.situacao, ORCAMENTO_SITUACOES_EXCLUIDAS));
+    if (!list.length) return [];
+
+    // Já entrou neste bot (iniciado ou pulado de vez)?
+    if (cadenceId) {
+      const done = await this.prisma.cadenceEnrollment.findMany({
+        where: { cadenceId, refKey: { in: list.map((d) => d.id) } },
+        select: { refKey: true },
+      });
+      const set = new Set(done.map((e) => e.refKey));
+      list = list.filter((d) => !set.has(d.id));
+      if (!list.length) return [];
+    }
+
+    // Filtros do lead (mesma regra do Disparo em massa): funil/etapa, sem
+    // resposta há N dias e sem opt-out.
+    const contactIds = [...new Set(list.map((d) => d.contactId as string))];
+    const audience = new BroadcastAudienceService(this.prisma);
+    const okContacts = await this.prisma.contact.findMany({
+      where: {
+        AND: [
+          audience.buildWhere(organizationId, {
+            hasOrcamento: true,
+            pipelineId: cfg.pipelineId ?? undefined,
+            stageId: cfg.stageId ?? undefined,
+            noReplyDays: cfg.noReplyDays || undefined,
+          }),
+          { id: { in: contactIds } },
+        ],
+      },
+      select: { id: true },
+    });
+    const ok = new Set(okContacts.map((c) => c.id));
+    list = list.filter((d) => ok.has(d.contactId as string));
+    if (!list.length || !cfg.excludePedido) return list;
+
+    // Virou pedido DEPOIS do orçamento (mesma regra da recuperação por IA)?
+    const pedidos = await this.prisma.tinyDocument.findMany({
+      where: {
+        organizationId,
+        kind: 'PEDIDO',
+        contactId: { in: [...ok] },
+        situacao: { notIn: PEDIDO_SITUACOES_EXCLUIDAS },
+      },
+      select: { contactId: true, data: true, createdAt: true },
+    });
+    return list.filter((d) => {
+      const ref = d.data ?? d.createdAt;
+      const refDay = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate());
+      return !pedidos.some(
+        (p) => p.contactId === d.contactId && ((p.data && p.data >= refDay) || p.createdAt >= d.createdAt),
+      );
+    });
+  }
+
+  /**
+   * Varredura dos bots PROPOSAL (job a cada 15 min). Cada orçamento entra uma
+   * vez (cadence_enrollments). Um orçamento por cliente por rodada; cliente já
+   * abordado por este bot na janela (maxDays) não recebe de novo. Usa a conversa
+   * mais recente do cliente num canal que pode disparar (sem trava de follow-up
+   * e dentro das origens do bot). Fora do horário do bot, tenta na próxima.
+   */
+  async scanProposals(): Promise<void> {
+    const cadences = await this.prisma.cadence.findMany({ where: { active: true, triggerType: 'PROPOSAL' } });
+    for (const c of cadences) {
+      try {
+        const cfg = readProposalTrigger(c.triggerConfig);
+        const cands = await this.findProposalCandidates(c.organizationId, cfg, c.id);
+        const channelFilter = Array.isArray(c.channelFilter) ? (c.channelFilter as string[]) : [];
+        const since = new Date(Date.now() - cfg.maxDays * 86_400_000);
+        const seen = new Set<string>();
+        let started = 0;
+        let pulados = 0;
+        for (const d of [...cands].reverse()) {
+          // mais recente primeiro: o último orçamento de cada cliente é o que vale
+          if (started >= PROPOSAL_SCAN_LIMIT) break;
+          const contactId = d.contactId as string;
+          if (seen.has(contactId)) continue;
+          seen.add(contactId);
+
+          const convs = await this.prisma.conversation.findMany({
+            where: {
+              organizationId: c.organizationId,
+              contactId,
+              isGroup: false,
+              channel: { followUpBlocked: false, deletedAt: null },
+              ...(channelFilter.length ? { channelId: { in: channelFilter } } : {}),
+            },
+            orderBy: [{ lastMessageAt: { sort: 'desc', nulls: 'last' } }],
+            select: { id: true },
+            take: 5,
+          });
+          if (!convs.length) continue; // sem conversa que possa disparar: tenta de novo depois
+
+          const recent = await this.prisma.cadenceEnrollment.findFirst({
+            where: { cadenceId: c.id, status: 'started', conversationId: { in: convs.map((x) => x.id) }, createdAt: { gte: since } },
+            select: { id: true },
+          });
+          if (recent) {
+            await this.prisma.cadenceEnrollment
+              .create({ data: { cadenceId: c.id, refKey: d.id, conversationId: convs[0].id, status: 'skipped', reason: 'ja_abordado' } })
+              .catch(() => undefined);
+            pulados++;
+            continue;
+          }
+
+          // Reserva (idempotente) e dispara.
+          let enrollmentId: string;
+          try {
+            enrollmentId = (
+              await this.prisma.cadenceEnrollment.create({
+                data: { cadenceId: c.id, refKey: d.id, conversationId: convs[0].id, status: 'started' },
+                select: { id: true },
+              })
+            ).id;
+          } catch {
+            continue; // outra rodada já pegou
+          }
+          const res = await this.start(c.id, c.organizationId, convs[0].id).catch((e: any) => ({
+            started: false,
+            reason: `erro: ${e?.message ?? e}`,
+          }));
+          if (res.started) {
+            started++;
+          } else if (res.reason === 'outside_business_hours' || res.reason === 'within_business_hours') {
+            await this.prisma.cadenceEnrollment.delete({ where: { id: enrollmentId } }).catch(() => undefined);
+          } else {
+            await this.prisma.cadenceEnrollment
+              .update({ where: { id: enrollmentId }, data: { status: 'skipped', reason: String(res.reason ?? '').slice(0, 200) } })
+              .catch(() => undefined);
+            pulados++;
+          }
+        }
+        if (started || pulados) {
+          this.logger.log(`Salesbot "${c.name}" (orçamento): iniciados=${started} pulados=${pulados}`);
+        }
+      } catch (err: any) {
+        this.logger.warn(`scanProposals falhou (cadence ${c.id}): ${err?.message ?? err}`);
+      }
+    }
+  }
+
+  /**
+   * Prévia para a tela: quantos orçamentos entrariam AGORA com estes filtros e
+   * uma amostra. Ex.: { total: 37, amostra: [{ orcamento: '1203', cliente: 'Ana', valor: 1800, data }] }
+   */
+  async previewProposals(organizationId: string, raw: unknown, cadenceId?: string | null) {
+    let cfg: ProposalTriggerConfig;
+    try {
+      cfg = sanitizeProposalTrigger(raw ?? {});
+    } catch (e: any) {
+      throw new BadRequestException(e.message);
+    }
+    if (cadenceId) await this.get(cadenceId, organizationId);
+    const cands = await this.findProposalCandidates(organizationId, cfg, cadenceId ?? null);
+    const clientes = new Set(cands.map((d) => d.contactId));
+    return {
+      total: cands.length,
+      clientes: clientes.size,
+      amostra: [...cands]
+        .reverse()
+        .slice(0, 10)
+        .map((d) => ({
+          orcamento: d.numero,
+          cliente: d.clienteNome,
+          valor: d.valor != null ? Number(d.valor) : null,
+          data: d.data ?? d.createdAt,
+        })),
+    };
   }
 
   // ─── Motor (grafo) ─────────────────────────────
@@ -1085,12 +1324,17 @@ export class CadencesService implements OnModuleInit {
         : null;
       if (tpl && tpl.status === 'APPROVED' && (tpl.metaName || tpl.name)) {
         const metaName = tpl.metaName ?? this.toMetaName(tpl.name);
+        // Variáveis do modelo: {{1}} = primeiro nome do cliente, {{2}} = da
+        // vendedora (mesma regra do 1º contato). Sem variáveis → só nome+idioma.
+        const params = templateParams(conversation.contact?.name, conversation.assignedTo?.name);
+        const nVars = countVars(tpl.bodyText);
+        const providerContent = templatePayload(metaName, tpl.language, params, nVars);
         const message = await this.prisma.message.create({
           data: {
             conversationId,
             direction: MessageDirection.OUTBOUND,
             type: MessageContentType.TEMPLATE,
-            content: { text: tpl.bodyText, template: { name: metaName } },
+            content: { text: renderBody(tpl.bodyText, params), template: { name: metaName } },
             status: MessageStatus.QUEUED,
             senderId: null,
             metadata: { source: 'cadence', templateId, viaTemplate: true },
@@ -1104,7 +1348,7 @@ export class CadencesService implements OnModuleInit {
             contactExternalId: cc.externalId,
             message: {
               type: 'TEMPLATE',
-              content: { name: metaName, language: { code: tpl.language } },
+              content: providerContent,
             },
           },
           {

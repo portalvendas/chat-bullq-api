@@ -1851,6 +1851,8 @@ model Cadence {
   /// Como dispara: MANUAL | TAG_ADDED (triggerValue = nome da tag)
   triggerType       String   @default("MANUAL") @map("trigger_type")
   triggerValue      String?  @map("trigger_value")
+  /// Filtros do gatilho PROPOSAL (orçamento lançado): { minDays, maxDays, noReplyDays, excludePedido, minValue, pipelineId, stageId }.
+  triggerConfig     Json     @default("{}") @map("trigger_config")
   stopOnReply       Boolean  @default(true) @map("stop_on_reply")
   businessHoursOnly Boolean  @default(false) @map("business_hours_only")
   /// Janela de execução por horário (Expediente), avaliada no disparo:
@@ -1872,9 +1874,30 @@ model Cadence {
 
   organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   runs         CadenceRun[]
+  enrollments  CadenceEnrollment[]
 
   @@index([organizationId, active], name: "idx_cadence_org_active")
   @@map("cadences")
+}
+
+/// Entrada de um orçamento (ou outra referência) num Salesbot com gatilho
+/// automático por varredura — garante que cada orçamento entra no bot uma vez.
+model CadenceEnrollment {
+  id             String   @id @default(cuid())
+  cadenceId      String   @map("cadence_id")
+  /// Referência que entrou (ex.: tinyDocumentId do orçamento).
+  refKey         String   @map("ref_key")
+  conversationId String?  @map("conversation_id")
+  /// started | skipped
+  status         String
+  reason         String?
+  createdAt      DateTime @default(now()) @map("created_at")
+
+  cadence Cadence @relation(fields: [cadenceId], references: [id], onDelete: Cascade)
+
+  @@unique([cadenceId, refKey], name: "uq_cadence_enrollment_ref")
+  @@index([cadenceId, createdAt], name: "idx_cadence_enrollment_time")
+  @@map("cadence_enrollments")
 }
 
 model CadenceRun {

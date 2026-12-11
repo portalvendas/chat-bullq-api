@@ -87,6 +87,15 @@ export class CadencesController {
     return this.service.start(id, orgId, body?.conversationId, userId);
   }
 
+  @Post('proposal-preview')
+  @ApiOperation({ summary: 'Prévia do gatilho por orçamento: quantos orçamentos entrariam agora + amostra' })
+  proposalPreview(
+    @CurrentOrg('id') orgId: string,
+    @Body() body: { triggerConfig?: unknown; cadenceId?: string | null },
+  ) {
+    return this.service.previewProposals(orgId, body?.triggerConfig ?? {}, body?.cadenceId ?? null);
+  }
+
   @Post('import-kommo')
   @ApiOperation({ summary: 'Importa bots exportados do Kommo como Salesbots' })
   importKommo(

@@ -8,7 +8,7 @@ interface CadenceJob {
   runId?: string;
   // motor de grafo
   nodeId?: string;
-  kind?: 'advance' | 'timeout' | 'inactivity-scan';
+  kind?: 'advance' | 'timeout' | 'inactivity-scan' | 'proposal-scan';
   // legado linear (jobs em voo de antes do deploy)
   stepIndex?: number;
 }
@@ -32,6 +32,8 @@ export class CadencesProcessor extends WorkerHost {
     try {
       if (kind === 'inactivity-scan') {
         await this.service.scanInactivity();
+      } else if (kind === 'proposal-scan') {
+        await this.service.scanProposals();
       } else if (typeof stepIndex === 'number' && !kind && runId) {
         await this.service.runStep(runId, stepIndex); // legado
       } else if (kind === 'timeout' && nodeId && runId) {

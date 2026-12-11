@@ -244,8 +244,15 @@ export class WhatsAppOfficialMessageMapper {
       sticker: MessageContentType.STICKER,
       location: MessageContentType.LOCATION,
       reaction: MessageContentType.REACTION,
-      interactive: MessageContentType.INTERACTIVE,
-      button: MessageContentType.INTERACTIVE,
+      // Resposta de BOTÃO (de modelo = 'button'; de mensagem interativa =
+      // 'interactive' button_reply/list_reply) vira TEXTO com o título do botão,
+      // pra aparecer no chat ("Condição Especial") e contar como resposta do
+      // cliente. Outros interativos seguem como INTERACTIVE.
+      interactive:
+        msg.interactive?.type === 'button_reply' || msg.interactive?.type === 'list_reply'
+          ? MessageContentType.TEXT
+          : MessageContentType.INTERACTIVE,
+      button: MessageContentType.TEXT,
       template: MessageContentType.TEMPLATE,
     };
     return map[type] || MessageContentType.TEXT;
@@ -296,6 +303,13 @@ export class WhatsAppOfficialMessageMapper {
             emoji: msg.reaction?.emoji,
             targetMessageId: msg.reaction?.message_id,
           },
+        };
+      case 'button':
+        // Toque num botão de resposta rápida de MODELO:
+        // { type: 'button', button: { text: 'Já Comprei', payload: 'Já Comprei' } }
+        return {
+          interactive: { type: 'template_button', buttonId: msg.button?.payload },
+          text: msg.button?.text || msg.button?.payload || '[botão]',
         };
       case 'interactive':
         if (msg.interactive?.type === 'button_reply') {

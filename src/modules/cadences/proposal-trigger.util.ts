@@ -97,3 +97,100 @@ export function describeProposalTrigger(cfg: ProposalTriggerConfig): string {
   if (cfg.minValue) partes.push(`≥ R$ ${cfg.minValue.toLocaleString('pt-BR')}`);
   return partes.join(' · ');
 }
+
+// ─── Quem já comprou ─────────────────────────────────────────────────────
+// O pedido do Tiny nem sempre está ligado ao MESMO contato do orçamento (lead
+// duplicado, pedido casado por outro dado). Por isso "já tem pedido" compara a
+// identidade do comprador: contato, telefone (8 últimos dígitos), CPF/CNPJ, e-mail e
+// nome completo.
+
+/** Chave de telefone: 8 últimos dígitos (aguenta com/sem 55, DDD e 9º dígito). Curto demais → null. */
+export function phoneKey(v: unknown): string | null {
+  const d = String(v ?? '').replace(/\D/g, '');
+  return d.length >= 10 ? d.slice(-8) : null;
+}
+/** CPF (11) ou CNPJ (14) só com dígitos; outro tamanho → null. */
+export function docKey(v: unknown): string | null {
+  const d = String(v ?? '').replace(/\D/g, '');
+  return d.length === 11 || d.length === 14 ? d : null;
+}
+/**
+ * Nome completo normalizado (sem acento/caixa/pontuação). Só vale com 2+ palavras
+ * e 8+ letras — "Ana" sozinho não identifica ninguém.
+ * Ex.: nameKey('Cristine  CUNHA') → 'cristine cunha'; nameKey('Ana') → null
+ */
+export function nameKey(v: unknown): string | null {
+  const n = String(v ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return n.split(' ').length >= 2 && n.replace(/\s/g, '').length >= 8 ? n : null;
+}
+export function emailKey(v: unknown): string | null {
+  const e = String(v ?? '').trim().toLowerCase();
+  return /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(e) ? e : null;
+}
+
+export interface BuyerIndex {
+  contacts: Set<string>;
+  phones: Set<string>;
+  docs: Set<string>;
+  emails: Set<string>;
+  names: Set<string>;
+}
+
+/** Índice de quem tem pedido válido. Ex.: buyerIndex([{ contactId: 'c1', telefone: '(46) 99130-0918' }]) */
+export function buyerIndex(
+  pedidos: Array<{ contactId?: string | null; telefone?: string | null; contatoTelefone?: string | null; cpfCnpj?: string | null; email?: string | null; contatoEmail?: string | null; nome?: string | null; contatoNome?: string | null }>,
+): BuyerIndex {
+  const idx: BuyerIndex = { contacts: new Set(), phones: new Set(), docs: new Set(), emails: new Set(), names: new Set() };
+  for (const p of pedidos) {
+    if (p.contactId) idx.contacts.add(p.contactId);
+    for (const t of [p.telefone, p.contatoTelefone]) {
+      const k = phoneKey(t);
+      if (k) idx.phones.add(k);
+    }
+    const d = docKey(p.cpfCnpj);
+    if (d) idx.docs.add(d);
+    for (const e of [p.email, p.contatoEmail]) {
+      const k = emailKey(e);
+      if (k) idx.emails.add(k);
+    }
+    for (const n of [p.nome, p.contatoNome]) {
+      const k = nameKey(n);
+      if (k) idx.names.add(k);
+    }
+  }
+  return idx;
+}
+
+/** O cliente deste orçamento já tem pedido? (qualquer um dos dados bate) */
+export function alreadyBought(
+  c: {
+    contactId?: string | null;
+    telefones: Array<string | null | undefined>;
+    cpfCnpj?: string | null;
+    emails: Array<string | null | undefined>;
+    nomes?: Array<string | null | undefined>;
+  },
+  idx: BuyerIndex,
+): boolean {
+  if (c.contactId && idx.contacts.has(c.contactId)) return true;
+  if (c.telefones.some((t) => {
+    const k = phoneKey(t);
+    return !!k && idx.phones.has(k);
+  })) return true;
+  const d = docKey(c.cpfCnpj);
+  if (d && idx.docs.has(d)) return true;
+  if (c.emails.some((e) => {
+    const k = emailKey(e);
+    return !!k && idx.emails.has(k);
+  })) return true;
+  return (c.nomes ?? []).some((n) => {
+    const k = nameKey(n);
+    return !!k && idx.names.has(k);
+  });
+}

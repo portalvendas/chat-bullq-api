@@ -34,6 +34,8 @@ import {
 } from '../proposal-recovery/proposal-recovery.constants';
 import {
   PROPOSAL_SCAN_LIMIT,
+  alreadyBought,
+  buyerIndex,
   proposalWindow,
   readProposalTrigger,
   sanitizeProposalTrigger,
@@ -665,7 +667,7 @@ export class CadencesService implements OnModuleInit {
         OR: [{ data: { gte: from, lte: to } }, { data: null, createdAt: { gte: from, lte: to } }],
         ...(cfg.minValue ? { valor: { gte: cfg.minValue } } : {}),
       },
-      select: { id: true, numero: true, data: true, createdAt: true, valor: true, situacao: true, contactId: true, clienteNome: true },
+      select: { id: true, numero: true, data: true, createdAt: true, valor: true, situacao: true, contactId: true, clienteNome: true, clienteTelefone: true, clienteCpfCnpj: true, clienteEmail: true },
       orderBy: [{ data: 'asc' }, { createdAt: 'asc' }],
       take: 1000,
     });
@@ -699,27 +701,61 @@ export class CadencesService implements OnModuleInit {
           { id: { in: contactIds } },
         ],
       },
-      select: { id: true },
+      select: { id: true, phone: true, email: true, name: true },
     });
     const ok = new Set(okContacts.map((c) => c.id));
     list = list.filter((d) => ok.has(d.contactId as string));
     if (!list.length || !cfg.excludePedido) return list;
 
-    // Virou pedido DEPOIS do orçamento (mesma regra da recuperação por IA)?
-    const pedidos = await this.prisma.tinyDocument.findMany({
-      where: {
-        organizationId,
-        kind: 'PEDIDO',
-        contactId: { in: [...ok] },
-        situacao: { notIn: PEDIDO_SITUACOES_EXCLUIDAS },
-      },
-      select: { contactId: true, data: true, createdAt: true },
-    });
+    // JÁ COMPROU (qualquer data, pedido não cancelado)? Compara a identidade do
+    // comprador — contato, telefone, CPF/CNPJ, e-mail e nome completo —, porque o pedido do Tiny
+    // nem sempre está ligado ao mesmo contato do orçamento (lead duplicado).
+    const pedidos = await this.prisma.$queryRaw<
+      Array<{ contactId: string | null; telefone: string | null; contatoTelefone: string | null; cpfCnpj: string | null; email: string | null; contatoEmail: string | null; nome: string | null; contatoNome: string | null; situacao: string | null }>
+    >`
+      SELECT d.contact_id AS "contactId", d.cliente_telefone AS telefone, c.phone AS "contatoTelefone",
+             d.cliente_cpf_cnpj AS "cpfCnpj", d.cliente_email AS email, c.email AS "contatoEmail",
+             d.cliente_nome AS nome, c.name AS "contatoNome", d.situacao
+      FROM tiny_documents d
+      LEFT JOIN contacts c ON c.id = d.contact_id
+      WHERE d.organization_id = ${organizationId} AND d.kind = 'PEDIDO'`;
+    const idx = buyerIndex(pedidos.filter((p) => !situacaoExcluida(p.situacao, PEDIDO_SITUACOES_EXCLUIDAS)));
+    const contato = new Map(okContacts.map((c) => [c.id, c]));
+
+    // O cliente DISSE que já comprou: tocou "Já Comprei" (ou escreveu isso) em
+    // qualquer conversa, ou a vendedora marcou a etiqueta "Já comprou".
+    const disse = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT ct.id FROM contacts ct
+      WHERE ct.id = ANY(${[...ok]}::text[])
+        AND (
+          EXISTS (
+            SELECT 1 FROM contact_tags x JOIN tags t ON t.id = x.tag_id
+            WHERE x.contact_id = ct.id
+              AND translate(lower(t.name), 'áã', 'aa') IN ('ja comprou', 'ja comprei', 'cliente ja comprou')
+          )
+          OR EXISTS (
+            SELECT 1 FROM conversations cv JOIN messages m ON m.conversation_id = cv.id
+            WHERE cv.contact_id = ct.id AND m.direction = 'INBOUND'
+              AND (
+                translate(lower(coalesce(m.metadata->'rawPayload'->'button'->>'text', '')), 'á', 'a') = 'ja comprei'
+                OR translate(lower(trim(coalesce(m.content->>'text', ''))), 'á', 'a') IN ('ja comprei', 'ja comprei!', 'ja comprei.')
+              )
+          )
+        )`;
+    const jaComprou = new Set(disse.map((r) => r.id));
+
     return list.filter((d) => {
-      const ref = d.data ?? d.createdAt;
-      const refDay = new Date(ref.getFullYear(), ref.getMonth(), ref.getDate());
-      return !pedidos.some(
-        (p) => p.contactId === d.contactId && ((p.data && p.data >= refDay) || p.createdAt >= d.createdAt),
+      const ct = contato.get(d.contactId as string);
+      if (jaComprou.has(d.contactId as string)) return false;
+      return !alreadyBought(
+        {
+          contactId: d.contactId,
+          telefones: [d.clienteTelefone, ct?.phone],
+          cpfCnpj: d.clienteCpfCnpj,
+          emails: [d.clienteEmail, ct?.email],
+          nomes: [d.clienteNome, ct?.name],
+        },
+        idx,
       );
     });
   }
